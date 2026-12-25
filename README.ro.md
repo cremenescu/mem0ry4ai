@@ -1,5 +1,7 @@
 # mem0ry4ai
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-cremenescu-mem0ry4ai-053d1f06/badge.svg)](https://www.tensorblock.co/mcp/servers/github-cremenescu-mem0ry4ai-053d1f06)
+
 Memorie persistenta, local-first, pentru agenti de cod — construita pentru [Claude Code](https://claude.com/claude-code).
 
 **Pagina proiectului:** [cremenescu.ro/ro/mem0ry4ai](https://cremenescu.ro/ro/mem0ry4ai/)
