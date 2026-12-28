@@ -78,6 +78,8 @@ def test_redaction_values(mem):
     wg = "Qz7" * 14 + "x="                    # 44 characters, as a WireGuard key has
     hx = "0f3a" * 16
     word = "correct" + "horse"                # letters only: a value by where it stands, not by its shape
+    lm_id, lm_key = "aB3c" * 2, "Zx9q" * 5    # an id and a secret, as a token in two parts joins them
+    lm = "sk-lm-" + lm_id + ":" + lm_key
     masked = [
         # (what it is, the text, the secret that must be gone, words that must still be there)
         ("a Romanian keyword with a separator", "user: admin, parola: " + pw, pw, "user: admin, parola: "),
@@ -122,6 +124,17 @@ def test_redaction_values(mem):
         ("a bcrypt hash", "admin:$2y$10$" + "k" * 53, "k" * 53, "admin:"),
         ("a fine-grained GitHub token", "github_pat_" + "A1b2" * 15, "A1b2" * 15, ""),
         ("a prefixed provider key", "sk-proj-" + "aB3_" * 12, "aB3_" * 12, ""),
+        ("a token in two parts joined by a colon", lm, lm_key, ""),
+        ("the id of such a token, which goes with its secret", "the server takes " + lm + " as its key", lm_id,
+         " as its key"),
+        ("such a token in quotes after an environment name", "export SOME_AUTH_TOKEN='" + lm + "' && run", lm_key,
+         "' && run"),
+        ("such a token after Bearer", "curl -H 'Authorization: Bearer " + lm + "' http://localhost:1234/v1/models",
+         lm_key, "' http://localhost:1234/v1/models"),
+        ("such a token with a longer id after a key name", "api_key = sk-lm-" + lm_id * 2 + ":" + lm_key, lm_key,
+         "api_key = "),
+        ("such a token with a longer id after Bearer", "Authorization: Bearer sk-lm-" + lm_id * 2 + ":" + lm_key,
+         lm_key, "Authorization: Bearer "),
         ("a Stripe live key", "the shop charges with " + "sk_" + "live_" + "a1B2" * 6 + " in production",
          "a1B2" * 6, " in production"),
         ("a Google API key", "the map loads with " + "AI" + "za" + "Sy" + "a1B2-c3D4_" * 3 + "xyz from the console",
@@ -180,6 +193,11 @@ def test_redaction_values(mem):
         "PGPASSWORD=$DB_SECRET psql -h db", "password=<your password>", "password=xxxxxxxx",
         "PWD=/home/someone/project", "pwd=./build/output", "pwd=C:\\Users\\xxxxx",
         "password=https://example.org/reset", "the short one (pwd=ab).",
+        # a colon in the middle: a host and its port, a time, a digest under its label, and what only
+        # begins like a token in two parts
+        "the local server listens on localhost:1234 and the proxy on 10.0.0.5:8443",
+        "the backup starts at 03:30 and writes to /var/log/backup.log:120",
+        "token: sha256:" + hx, "sk-lm-" + lm_id + ": the id alone, then words", "sk-lm-" + lm_id + ":" + "Zx9q" * 3,
         # pass as a word, inside a word, and at the end of a hyphenated one
         "second pass: done", "compass=north", "first-pass: 1200 files",
     ]
@@ -187,6 +205,9 @@ def test_redaction_values(mem):
         out, found = redact.redact(text)
         check(f"leaves alone {text[:46]!r}", out == text and not found and not redact.scan(text),
               f"got {out[:70]!r}")
+    both = lm + " for the local server and sk-proj-" + "aB3_" * 12 + " for the hosted one"
+    check("scan() names a label once, however many patterns stand under it",
+          redact.scan(both).count("LLM_API_KEY") == 1, f"got {redact.scan(both)}")
 
 
 def test_injection_scan(mem):
@@ -899,6 +920,152 @@ def test_symbol_gone(mem, store):
         shutil.rmtree(proj, ignore_errors=True)
 
 
+def test_drift_own_files(mem, store):
+    """A project's files are the ones git calls its own -- tracked, or new and not ignored -- and
+    not everything that sits under its folder.
+
+    Measured on a real store: one project of about a hundred source files had 49 other checkouts
+    under its folder (worktrees, packages a build had fetched) and four build folders, 121,000 files
+    in all. Every check walked and read them, 6.5 of its 10 seconds, and they answered in the
+    project's name: a file deleted from it was "moved: now at .claude/worktrees/<name>/...", and a
+    function removed from it was still found in a stale copy, so the memory about it was never
+    offered for a re-read.
+
+    The cost is checked too, by noting every program the check starts: the list is asked of git
+    once per project and only where something needs it. A list asked of every project is a program
+    started for each of them, and on that store fewer than half had anything that needed one."""
+    print("\ndrift — a project's files are the ones git calls its own")
+    proj = os.path.join(os.path.dirname(store), "guardown")
+    plain = os.path.join(os.path.dirname(store), "guardplain")
+    nested = os.path.join(proj, ".claude", "worktrees", "w1")
+    git = ["git", "-C", proj, "-c", "commit.gpgsign=false", "-c", "user.email=t@t", "-c", "user.name=t"]
+    old = "2000-01-01 00:00:00"
+
+    def run(*args, **kw):
+        return subprocess.run(git + list(args), capture_output=True, text=True, **kw)
+
+    def write(rel, text, root=proj):
+        full = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(text)
+
+    def rec(rid, files, body="", scope="project:guardown"):
+        return {"id": rid, "body": body, "title": "",
+                "meta": {"scope": scope, "files": files, "status": "active", "created": old, "updated": old}}
+
+    def checked(*records):
+        """check_drift with every program it starts noted: ({id: [(path, verdict, detail)]}, [argv])."""
+        started, real = [], subprocess.run
+
+        def noting(cmd, *a, **kw):
+            started.append(list(cmd))
+            return real(cmd, *a, **kw)
+
+        subprocess.run = noting
+        try:
+            found = {r["id"]: f for r, f in mem.check_drift(list(records), since_commits=99999)}
+        finally:
+            subprocess.run = real
+        return found, started
+
+    def verdicts(found, rid):
+        return [(v, d) for _, v, d in found.get(rid, [])]
+
+    os.makedirs(proj, exist_ok=True)
+    if subprocess.run(["git", "-C", proj, "init", "-q"], capture_output=True).returncode != 0:
+        check("git is available for the test of a project's own files", False, "git init failed")
+        return
+    ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+    try:
+        write("src/app.py", "def living_function():\n    return 1\n\ndef retired_function():\n    return 2\n")
+        write("kept/helper.py", "h\n")
+        write("kept/removed.py", "r\n")
+        write(".gitignore", "out/\n")
+        run("add", "-A")
+        run("commit", "-q", "-m", "one")
+        write("src/app.py", "def living_function():\n    return 1\n")
+        run("add", "-A")
+        run("commit", "-q", "-m", "retire one function")
+        # What sits under the folder and is not the project's: a build's output, which git is told
+        # to ignore, and a checkout of its own. Each holds a copy of the function that was retired
+        # and a file that exists nowhere in the project itself.
+        write("out/generated.py", "def retired_function():\n    return 2\n")
+        write("out/lost.py", "x\n")
+        os.makedirs(nested, exist_ok=True)
+        subprocess.run(["git", "-C", nested, "init", "-q"], capture_output=True)
+        write(".claude/worktrees/w1/src/app.py", "def retired_function():\n    return 2\n")
+        write(".claude/worktrees/w1/App/Only.py", "o\n")
+        write("fresh/newcomer.py", "n\n")                  # new, not ignored, not committed
+        os.remove(os.path.join(proj, "kept", "removed.py"))  # deleted, the deletion not committed
+        # A file in the middle of a merge: git lists it once per side.
+        write("conf/twice.py", "t\n")
+        blob = run("hash-object", "-w", "conf/twice.py").stdout.strip()
+        run("update-index", "--index-info",
+            input="".join(f"100644 {blob} {side}\tconf/twice.py\n" for side in (1, 2, 3)))
+
+        listed = mem._project_files(proj) or []
+        check("a project's own files are the tracked ones and the new ones git does not ignore",
+              {"src/app.py", "kept/helper.py", "fresh/newcomer.py"} <= set(listed)
+              and not any(f.startswith("out/") for f in listed), f"listed {listed}")
+        check("a checkout nested in the project is not listed, nor anything inside it",
+              bool(listed) and not any(f.endswith("/") or f.startswith(".claude/") for f in listed),
+              f"listed {listed}")
+
+        found, started = checked(rec("o-nested", "gone/Only.py"), rec("o-ignored", "gone/lost.py"),
+                                 rec("o-new", "old/newcomer.py"), rec("o-merge", "lost/twice.py"),
+                                 rec("o-deleted", "was/removed.py"),
+                                 rec("o-symbol", "src/app.py", "relies on retired_function() to run"),
+                                 rec("o-alive", "src/app.py", "relies on living_function() to run"))
+        check("a copy in a checkout nested in the project is not where its file moved to",
+              verdicts(found, "o-nested") == [("missing", "no such file in the project")],
+              f"got {found.get('o-nested')!r}")
+        check("a file git is told to ignore is not where the project's file moved to",
+              verdicts(found, "o-ignored") == [("missing", "no such file in the project")],
+              f"got {found.get('o-ignored')!r}")
+        check("a new file that is not ignored is the project's, committed or not",
+              verdicts(found, "o-new") == [("moved", "now at " + os.path.join("fresh", "newcomer.py"))],
+              f"got {found.get('o-new')!r}")
+        check("a file in the middle of a merge is one file, not one per side",
+              verdicts(found, "o-merge") == [("moved", "now at " + os.path.join("conf", "twice.py"))],
+              f"got {found.get('o-merge')!r}")
+        check("a file deleted and not yet committed is gone, whatever git still lists",
+              verdicts(found, "o-deleted") == [("missing", "no such file in the project")],
+              f"got {found.get('o-deleted')!r}")
+        check("a function that lives on only in copies that are not the project's is reported gone",
+              [v for v, _ in verdicts(found, "o-symbol")] == ["symbol-gone"] and "o-alive" not in found,
+              f"got {found.get('o-symbol')!r} / {found.get('o-alive')!r}")
+        lists = [c for c in started if "ls-files" in c]
+        check("the files of a project are asked of git once, however many memories need them",
+              len(lists) == 1, f"asked {len(lists)} times")
+
+        found, started = checked(rec("o-quiet", "src/app.py"))
+        check("a project with nothing to look for is not asked for its files",
+              found == {} and not any("ls-files" in c for c in started),
+              f"found {found!r}; started {[c[3:5] for c in started]}")
+
+        # A project git knows nothing about. The folder is walked, as it always was, to say where a
+        # file went; and since nothing can say a function "was here" without a history, none is
+        # looked for. The ceiling keeps git from finding a repository further up, should the suite
+        # itself be run from inside one.
+        os.environ["GIT_CEILING_DIRECTORIES"] = os.path.dirname(plain)
+        write("kept/plain.py", "def living_function():\n    return 1\n", root=plain)
+        found, started = checked(rec("p-moved", "plain.py", "relies on ghost_function() to run",
+                                     scope="project:guardplain"))
+        check("where git has no list, the folder is read as before",
+              verdicts(found, "p-moved") == [("moved", "now at " + os.path.join("kept", "plain.py"))],
+              f"got {found.get('p-moved')!r}")
+        check("a project without a history is not searched for a function that could not be called gone",
+              not any("-S" in c for c in started), f"started {[c[3:6] for c in started]}")
+    finally:
+        if ceiling is None:
+            os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+        else:
+            os.environ["GIT_CEILING_DIRECTORIES"] = ceiling
+        shutil.rmtree(proj, ignore_errors=True)
+        shutil.rmtree(plain, ignore_errors=True)
+
+
 def test_url_state(mem, store):
     """No link may silently drop the filters the user is looking at.
 
@@ -913,22 +1080,24 @@ def test_url_state(mem, store):
     import urllib.parse
     import urllib.request
 
-    port = 8879
-    env = dict(os.environ, MEM_DATA_DIR=store, MEM_WEB_PORT=str(port))
-    srv = subprocess.Popen([sys.executable, os.path.join(PROJ, "mem.py"), "serve"],
-                           env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    port = _free_port()
+    srv = _serve(store, port)
     try:
         base = f"http://127.0.0.1:{port}"
-        for _ in range(60):                       # wait for the port, no fixed sleep
-            try:
-                urllib.request.urlopen(base + "/", timeout=1).read()
-                break
-            except Exception:
-                import time
-                time.sleep(0.25)
-        else:
+        if not _answers(port, srv):
             check("web UI starts for the URL-state test", False, "server never answered")
             return
+
+        # The wait asks a cheap address, so the dashboard is asked for here, once -- over the store
+        # every test before this one has written to, and with the time a page gets elsewhere in
+        # this file, not a second: it runs the SessionStart hook for its health figures.
+        try:
+            html = urllib.request.urlopen(base + "/", timeout=30).read().decode("utf-8", "replace")
+            m = re.search(r'<ul class="health">(.*?)</ul>', html, re.S)
+            check("the dashboard renders, with what the health checks found",
+                  bool(m) and 'class="dot ' in m.group(1), "no health list on the page, or an empty one")
+        except Exception as e:
+            check("the dashboard renders, with what the health checks found", False, str(e))
 
         # (url, params that MUST survive a language switch)
         cases = [
@@ -1039,22 +1208,46 @@ def _free_port():
     return port
 
 
-def _serve(data_dir, port, argv=None, cwd=None):
+def _server_env(data_dir, port, base=None):
+    """What a web server started by a test runs with.
+
+    MEM_WEB_AUTOSTART=0 is part of it. The dashboard runs the SessionStart hook for its health
+    figures, and that hook starts a web server when nothing answers on the port. A test that had
+    just stopped its server could get a second one back that way -- detached, on the same port,
+    over a data folder the test was about to delete -- and it stayed until someone found it."""
+    return dict(os.environ if base is None else base, MEM_DATA_DIR=data_dir, MEM_WEB_PORT=str(port),
+                MEM_WEB_AUTOSTART="0")
+
+
+def _serve(data_dir, port, argv=None, cwd=None, env=None):
+    """Start a web server for a test. Every server the tests start goes through here."""
     return subprocess.Popen(argv or [sys.executable, os.path.join(PROJ, "mem.py"), "serve"], cwd=cwd,
-                            env=dict(os.environ, MEM_DATA_DIR=data_dir, MEM_WEB_PORT=str(port)),
+                            env=_server_env(data_dir, port, env),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _answers(port):
+def _answers(port, proc=None, window=60.0):
+    """Whether the server on `port` is up: True at its first answer, False after `window` seconds
+    without one, or as soon as `proc` -- the server the caller started -- has exited.
+
+    It asks /poll, and a request that got through is left to wait for its answer. It used to ask
+    for the dashboard and hang up after a second, sixty times: the dashboard starts several Python
+    processes for one view, so on a busy machine no try lasted long enough, the server kept working
+    for callers that had left, and a server that was up was reported as one that never answered."""
     import time
     import urllib.request
-    for _ in range(60):
+    deadline = time.monotonic() + window
+    while True:
+        if proc is not None and proc.poll() is not None:
+            return False                # whoever answers on that port now is not the server we started
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1).read()
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/poll", timeout=left).read()
             return True
         except Exception:
             time.sleep(0.25)
-    return False
 
 
 def _outlives(proc, grace=0.5):
@@ -1099,7 +1292,7 @@ def test_web_server_pid(mem, store):
         pid_file = os.path.join(data, ".web-server.pid")
         srv = _serve(data, port)
         procs.append(srv)
-        if not _answers(port):
+        if not _answers(port, srv):
             check("web UI starts for the pid test", False, "server never answered")
             return
         recorded = open(pid_file).read().strip() if os.path.exists(pid_file) else None
@@ -1122,7 +1315,7 @@ def test_web_server_pid(mem, store):
         srv = _serve(data, port, argv=[sys.executable, "mem.py", "serve"], cwd=PROJ)
         bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
         procs += [srv, bystander]
-        if not _answers(port) or srv.poll() is not None:
+        if not _answers(port, srv) or srv.poll() is not None:
             check("web UI starts for the stale-pid test", False, "server never answered")
             return
         with open(pid_file, "w") as f:
@@ -1171,6 +1364,184 @@ def test_web_server_pid(mem, store):
                 proc.stdout.close()
         for d in tmp:
             shutil.rmtree(d, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- uninstall: the port
+# `netstat -anv -p tcp` as macOS 26 prints it: the heading, then rows spaced the same way.
+_NETSTAT_HEAD = (
+    "Active Internet connections (including servers)\n"
+    "Proto Recv-Q Send-Q  Local Address                                 Foreign Address"
+    "                               (state)          rxbytes      txbytes  rhiwat  shiwat"
+    "          process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs\n")
+# The same question as an older system answers it: the pid in a column of its own.
+_NETSTAT_OLDER = (
+    "Active Internet connections (including servers)\n"
+    "Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)"
+    "      rhiwat  shiwat    pid   epid state  options\n"
+    "tcp4       0      0  127.0.0.1.9041         *.*                    LISTEN"
+    "       131072  131072   4242      0 00100 00000006\n")
+
+
+def _netstat_row(proto, local, foreign, state, name, pid):
+    return (f"{proto:<5} {0:>6} {0:>6}  {local:<22} {foreign:<22} {state:<11} {0:>12} {0:>12} "
+            f"{131072:>7} {131072:>7} {name:>16}:{pid:<6} 00100 00000006 000000000fc370a2 00000000 "
+            f"00000800 {1:>6} {0:>6} 000000\n")
+
+
+def _port_lookup(script, *args):
+    """A few lines run against uninstall.py in a process of their own; they print one JSON value.
+
+    Nothing in there is signalled, and no tool is run: where uninstall.py would ask one, it gets
+    the answer the caller wrote."""
+    data = tempfile.mkdtemp(prefix="mem-guard-")
+    try:
+        r = subprocess.run([sys.executable, "-c", "import json, sys; sys.path.insert(0, %r); "
+                            "import uninstall\n%s" % (PROJ, script), *args],
+                           capture_output=True, text=True,
+                           env=dict(os.environ, MEM_DATA_DIR=data, MEM_WEB_PORT=str(_free_port())))
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return {"crashed": (r.stdout + r.stderr).strip()[-200:]}
+
+
+_READ = "print(json.dumps(uninstall._netstat_listeners(sys.argv[1], int(sys.argv[2]))))"
+# argv: {tool: [exit code, what it printed] | "timeout"} (a tool left out is not installed),
+# sys.platform, os.name, the port. Prints [what _listeners returned, the commands it ran].
+_ASK = '''
+plan, ran = json.loads(sys.argv[1]), []
+class Reply:
+    def __init__(self, code, out):
+        self.returncode, self.stdout, self.stderr = code, out, ""
+def run(argv, **kw):
+    ran.append(" ".join(argv))
+    if argv[0] not in plan:
+        raise FileNotFoundError(argv[0])
+    if plan[argv[0]] == "timeout":
+        raise uninstall.subprocess.TimeoutExpired(argv, kw.get("timeout"))
+    return Reply(*plan[argv[0]])
+uninstall.subprocess.run = run
+uninstall.sys.platform, uninstall.os.name = sys.argv[2], sys.argv[3]
+print(json.dumps([uninstall._listeners(int(sys.argv[4])), ran]))
+'''
+
+
+def test_port_lookup():
+    """Who listens on a port, asked without waiting for a network share.
+
+    lsof, asked about sockets alone, still has the kernel describe every file and folder each
+    process holds open. With a share that took seconds to answer it ran past its 20 s, the lookup
+    came back with nothing, and the uninstall left the web server running ("no way on this machine
+    to see what listens on port N"). On macOS the socket table is read first, with netstat, and
+    lsof is what is left when that listing cannot be read.
+
+    Nothing listens for these checks and no tool is asked: the listings are written out, and
+    uninstall.py is handed the answers. The one exception is the last check, which reads this
+    machine's own listing for a port this test holds."""
+    print("\nuninstall — on macOS, who listens on a port is read from the socket table")
+    port, row = 9041, _netstat_row
+    here = row("tcp4", f"127.0.0.1.{port}", "*.*", "LISTEN", "python3.14", 4242)
+
+    def read(*rows, head=_NETSTAT_HEAD):
+        return _port_lookup(_READ, head + "".join(rows), str(port))
+
+    def cut(line):
+        return line.split("LISTEN")[0] + "LISTEN\n"
+
+    got = read(row("tcp4", "127.0.0.1.50001", "*.*", "LISTEN", "sshd", 51), here,
+               row("tcp4", "10.0.0.2.50002", "192.0.2.7.443", "ESTABLISHED", "Mail", 52))
+    check("the listener on the port is read, with its pid", got == [4242], f"got {got!r}")
+    got = read(row("tcp4", f"127.0.0.1.1{port}", "*.*", "LISTEN", "one", 11),
+               row("tcp4", f"*.{port}0", "*.*", "LISTEN", "two", 12),
+               row("tcp4", f"127.0.0.1.{str(port)[1:]}", "*.*", "LISTEN", "three", 13))
+    check("a port that only ends or begins the same way is another port", got == [], f"got {got!r}")
+    got = read(row("tcp4", f"127.0.0.1.{port}", "127.0.0.1.50003", "ESTABLISHED", "served", 21),
+               row("tcp4", "127.0.0.1.50003", f"127.0.0.1.{port}", "ESTABLISHED", "client", 22),
+               row("tcp4", "127.0.0.1.50004", f"127.0.0.1.{port}", "TIME_WAIT", "", 23))
+    check("a connection to or from the port is not a listener", got == [], f"got {got!r}")
+    got = read(row("tcp6", f"::1.{port}", "*.*", "LISTEN", "a", 31),
+               row("tcp46", f"*.{port}", "*.*", "LISTEN", "b", 32),
+               row("tcp6", f"fe80::1%lo0.{port}", "*.*", "LISTEN", "c", 33),
+               row("tcp4", f"*.{port}", "*.*", "LISTEN", "b", 32))
+    check("listeners on IPv6 and on every address count, each pid once", got == [31, 32, 33], f"got {got!r}")
+    got = read(row("tcp4", f"127.0.0.1.{port}", "*.*", "LISTEN", "Claude Helper", 20323))
+    check("a process name with a space in it does not move the pid", got == [20323], f"got {got!r}")
+    got = read(cut(row("tcp4", "127.0.0.1.50005", "*.*", "LISTEN", "cut", 61)), here)
+    check("a row that cannot be read, on another port, changes nothing", got == [4242], f"got {got!r}")
+
+    # Not an answer: None, which sends the question on to lsof. [] would say the port is free.
+    got = read(head="")
+    check("no listing at all is not an answer", got is None, f"got {got!r}")
+    got = read(head=_NETSTAT_OLDER)
+    check("a listing laid out another way is not read", got is None, f"got {got!r}")
+    got = read(cut(here))
+    check("a row cut short is not read, and does not crash", got is None, f"got {got!r}")
+    got = read(here.replace("python3.14:4242", "python3.14/4242"))
+    check("a row with no pid where the heading puts it is not guessed at", got is None, f"got {got!r}")
+    got = read(row("tcp4", f"127.0.0.1.{port}", "*.*", "LISTEN", "", 0))
+    check("pid 0 is not a process", got is None, f"got {got!r}")
+
+    netstat, lsof = "netstat -anv -p tcp", f"lsof -b -w -nP -iTCP:{port} -sTCP:LISTEN -t"
+    ss = f"ss -Hltnp sport = :{port}"
+
+    def ask(plan, platform="darwin", name="posix"):
+        got = _port_lookup(_ASK, json.dumps(plan), platform, name, str(port))
+        return got if isinstance(got, list) else [got, []]
+
+    found, ran = ask({"netstat": [0, _NETSTAT_HEAD + here], "lsof": [0, "777\n"]})
+    check("on macOS netstat is asked first, and lsof is not asked after it",
+          found == [4242] and ran == [netstat], f"found {found!r}, ran {ran!r}")
+    found, ran = ask({"netstat": [0, _NETSTAT_HEAD], "lsof": [0, "777\n"]})
+    check("nobody on the port is an answer too: lsof is not kept waiting for it",
+          found == [] and ran == [netstat], f"found {found!r}, ran {ran!r}")
+    found, ran = ask({"netstat": [0, _NETSTAT_OLDER], "lsof": [0, "777\n"]})
+    check("a listing that cannot be read sends the question to lsof",
+          found == [777] and ran == [netstat, lsof], f"found {found!r}, ran {ran!r}")
+    found, ran = ask({"lsof": [0, "777\n"]})
+    check("so does a netstat that is not there", found == [777] and ran == [netstat, lsof],
+          f"found {found!r}, ran {ran!r}")
+    found, ran = ask({"netstat": "timeout", "lsof": [0, "777\n"]})
+    check("and one that does not come back", found == [777] and ran == [netstat, lsof],
+          f"found {found!r}, ran {ran!r}")
+    found, ran = ask({"netstat": [1, _NETSTAT_HEAD + here], "lsof": [0, "777\n"]})
+    check("a netstat that failed is not believed, whatever it printed",
+          found == [777] and ran == [netstat, lsof], f"found {found!r}, ran {ran!r}")
+    found, ran = ask({"netstat": [0, _NETSTAT_OLDER], "lsof": "timeout"})
+    check("when neither can tell, the answer is that nothing can, not that the port is free",
+          found is None and ran == [netstat, lsof, ss], f"found {found!r}, ran {ran!r}")
+    found, ran = ask({"netstat": [0, _NETSTAT_OLDER], "lsof": [1, ""]})
+    check("and when lsof is the one to say the port is free, that stands",
+          found == [] and ran == [netstat, lsof, ss], f"found {found!r}, ran {ran!r}")
+    found, ran = ask({"netstat": [0, _NETSTAT_HEAD + here], "lsof": [1, ""],
+                      "ss": [0, f'LISTEN 0 128 127.0.0.1:{port} 0.0.0.0:* users:(("python3",pid=555,fd=3))\n']},
+                     platform="linux")
+    check("on Linux nothing changes: lsof, then ss, and no netstat",
+          found == [555] and ran == [lsof, ss], f"found {found!r}, ran {ran!r}")
+    found, ran = ask({"netstat": [0, f"  TCP    127.0.0.1:{port}         0.0.0.0:0              LISTENING       666\n"],
+                      "lsof": [0, "777\n"]}, platform="win32", name="nt")
+    check("on Windows nothing changes: netstat -ano alone",
+          found == [666] and ran == ["netstat -ano -p TCP"], f"found {found!r}, ran {ran!r}")
+
+    # The listings above are written by hand. This one is the machine's own: if a later macOS lays
+    # it out differently, the lookup quietly goes back to lsof, and this is where that shows.
+    got = ""
+    if sys.platform == "darwin":
+        import socket
+        held, data = socket.socket(), tempfile.mkdtemp(prefix="mem-guard-")
+        try:
+            held.bind(("127.0.0.1", 0))
+            held.listen(1)
+            mine = held.getsockname()[1]
+            got = _uninstall("uninstall._netstat_listeners(uninstall.subprocess.run(['netstat', '-anv', "
+                             f"'-p', 'tcp'], capture_output=True, text=True, timeout=20).stdout, {mine})",
+                             data, mine).strip()
+        finally:
+            held.close()
+            shutil.rmtree(data, ignore_errors=True)
+    check("on a Mac, this machine's own listing reads: the listener is this test",
+          sys.platform != "darwin" or got == f"[{os.getpid()}]", f"got {got[:160]!r}")
 
 
 # --------------------------------------------------------------------------- the meta-test
@@ -2631,9 +3002,8 @@ def test_duplicates_page(mem, store):
                          c1: [0, 0, 0, 0, 0, 1], c2: [0, 0.4359, 0, 0, 0, 0.9]})
         check("the vectors of the duplicates page test are in place", planted == "ok", planted)
 
-        srv = subprocess.Popen([sys.executable, os.path.join(PROJ, "mem.py"), "serve"], env=env,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not _answers(port):
+        srv = _serve(data, port, env=env)
+        if not _answers(port, srv):
             check("web UI starts for the duplicates page", False, "server never answered")
             return
         base = f"http://127.0.0.1:{port}"
@@ -2877,8 +3247,7 @@ def test_who_is_asking(mem, store):
     srv = None
 
     def start(**more):
-        return subprocess.Popen([sys.executable, os.path.join(PROJ, "mem.py"), "serve"], env=dict(env, **more),
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return _serve(data, port, env=dict(env, **more))
 
     def stop(proc):
         proc.terminate()
@@ -2911,7 +3280,7 @@ def test_who_is_asking(mem, store):
 
     try:
         srv = start()
-        if not _answers(port):
+        if not _answers(port, srv):
             check("web UI starts for the test of who is asking", False, "server never answered")
             return
         token = read("staging", ".csrf").strip()
@@ -3065,7 +3434,7 @@ def test_who_is_asking(mem, store):
 
         stop(srv)
         srv = start()
-        if not _answers(port):
+        if not _answers(port, srv):
             check("web UI starts again with the saved names", False, "server never answered")
             return
         got = {h: status(h) for h in (f"late.test:{port}", "proxy.late.test", "proxy.late.test:443",
@@ -3085,7 +3454,7 @@ def test_who_is_asking(mem, store):
         # ----- written by hand into the variable, where nothing validates it
         stop(srv)
         srv = start(MEM_WEB_ALLOWED_HOSTS="*, *.evil.example, http://evil.example, evil.example/, kept.test")
-        if not _answers(port):
+        if not _answers(port, srv):
             check("web UI starts with a list written by hand", False, "server never answered")
             return
         got = {h: status(h) for h in (f"evil.example:{port}", f"a.evil.example:{port}", f"anything.test:{port}")}
@@ -3127,6 +3496,931 @@ def test_mcp_surface(mem, store):
           f"got {upfront}")
     cut = sorted(n for n, t in tools.items() if units(t.get("description", "")) > cap)
     check("no tool description is longer than what is kept of it", bool(tools) and not cut, f"got {cut}")
+
+
+# --------------------------------------------------------------------------- the transcript index
+def test_session_index():
+    """The transcript index is derived, but not all of it can be derived again: it keeps the sessions
+    whose transcripts are gone from disk. Failing to open it must not delete it."""
+    import sessions
+    import sqlite3
+    data = tempfile.mkdtemp(prefix="mem-sessions-")
+    db = os.path.join(data, "store", ".sessions.db")
+    try:
+        con = sessions._connect(data)
+        if con is None:
+            check("the transcript index can be created", False, "no FTS5 in this Python's sqlite")
+            return
+        con.execute("INSERT INTO msgs (session_id, ts, cwd, project, role, text) VALUES (?,?,?,?,?,?)",
+                    ("s-gone", "2026-01-01T10:00:00Z", "/work/quokka", "quokka", "user", "the quokka sleeps at noon"))
+        con.execute("INSERT INTO indexed (session_id, path, mtime, nmsg) VALUES (?,?,?,?)",
+                    ("s-gone", os.path.join(data, "no-longer-here.jsonl"), 1.0, 1))
+        con.commit()
+        con.close()
+        writer = sqlite3.connect(db, isolation_level=None)
+        writer.execute("BEGIN EXCLUSIVE")           # another process in the middle of a long write
+        real = sqlite3.connect
+        sqlite3.connect = lambda *a, **k: real(*a, **dict(k, timeout=0.2))   # not the default five seconds
+        try:
+            got = sessions._connect(data)
+        finally:
+            sqlite3.connect = real
+            try:
+                writer.execute("COMMIT")
+            except sqlite3.Error:                   # its file was deleted under it: the checks below say so
+                pass
+            writer.close()
+        if got is not None:
+            got.close()
+        check("a transcript index locked by a writer is reported as unavailable", got is None)
+        check("a transcript index that could not be opened is still there", os.path.exists(db))
+        hits = sessions.search("quokka", data) or []
+        check("and still holds the session whose transcript is gone",
+              [h["session_id"] for h in hits] == ["s-gone"], f"got {hits}")
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def test_session_rebuild():
+    """`mem.py sessions --reindex` reads every transcript again. A session whose transcript is gone
+    cannot be read again: the rebuild keeps it, unless it is told to forget it."""
+    import redact
+    import sessions
+    import sqlite3
+    print("\nthe transcript index — a rebuild keeps what it cannot read again")
+    data = tempfile.mkdtemp(prefix="mem-rebuild-")
+    db = os.path.join(data, "store", ".sessions.db")
+    token = "sk-lm-" + "aB3c" * 2 + ":" + "Zx9q" * 5        # a shape the rules of today mask
+    tail = ("Zx9q" * 5).lower()[-12:].encode()              # the end of it, as the search index spells it
+
+    def transcript(sid, said):
+        """A transcript on disk and the pointer to it, as the capture hook records one."""
+        path = os.path.join(data, "transcripts", sid + ".jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            for i, text in enumerate(said):
+                role = "assistant" if i % 2 else "user"
+                content = [{"type": "text", "text": text}] if i % 2 else text
+                f.write(json.dumps({"type": role, "timestamp": "2026-01-01T10:%02d:%02dZ" % (i // 60, i % 60),
+                                    "message": {"role": role, "content": content}}) + "\n")
+        os.makedirs(os.path.join(data, "staging"), exist_ok=True)
+        with open(os.path.join(data, "staging", "sessions.jsonl"), "a") as f:
+            f.write(json.dumps({"session_id": sid, "transcript_path": path, "cwd": "/work/" + sid}) + "\n")
+        return path
+
+    def texts(sid):
+        con = sqlite3.connect(db)
+        try:
+            return [t for (t,) in con.execute("SELECT text FROM msgs WHERE session_id=? ORDER BY rowid", (sid,))]
+        except sqlite3.Error:
+            return []
+        finally:
+            con.close()
+
+    def found(word):
+        try:
+            return sorted({h["session_id"] for h in sessions.search(word, data, limit=500) or []})
+        except sqlite3.Error as e:
+            return [str(e)]
+
+    def state():
+        """Everything the index holds, and the tables it is made of."""
+        con = sqlite3.connect(db)
+        try:
+            return (con.execute("SELECT session_id, ts, cwd, project, role, text FROM msgs ORDER BY rowid").fetchall(),
+                    con.execute("SELECT session_id, path, nmsg FROM indexed ORDER BY session_id").fetchall(),
+                    sorted(r[0] for r in con.execute("SELECT name FROM sqlite_master")))
+        except sqlite3.Error as e:
+            return ("unreadable", str(e))
+        finally:
+            con.close()
+
+    def free_pages():
+        con = sqlite3.connect(db)
+        try:
+            return con.execute("PRAGMA freelist_count").fetchone()[0]
+        except sqlite3.Error:
+            return -1
+        finally:
+            con.close()
+
+    def asides():
+        return sorted(n for n in os.listdir(os.path.dirname(db)) if ".damaged-" in n)
+
+    def cli(*args):
+        return subprocess.run([sys.executable, os.path.join(PROJ, "mem.py"), "sessions"] + list(args),
+                              capture_output=True, text=True, env=dict(os.environ, MEM_DATA_DIR=data))
+
+    try:
+        gone_said = (["the quokka sleeps at noon", "its token is " + token + " until tomorrow"]
+                     + ["the numbat walks line %d of a long afternoon, " % i + "ant by ant " * 50 for i in range(300)])
+        gone = transcript("s-gone", gone_said)
+        had = os.environ.get("MEM_REDACT")
+        os.environ["MEM_REDACT"] = "0"          # read before the rule that masks the token was written
+        try:
+            first = sessions.build_index(data)
+        finally:
+            if had is None:
+                del os.environ["MEM_REDACT"]
+            else:
+                os.environ["MEM_REDACT"] = had
+        if first is None:
+            check("the transcript index can be created", False, "no FTS5 in this Python's sqlite")
+            return
+        transcript("s-live", ["the wombat digs at dawn", "a burrow, with " + token + " in it"])
+        transcript("s-other", ["the echidna rolls up"])
+        second = sessions.build_index(data)
+        live = " ".join(texts("s-live"))
+        check("a secret in a transcript is masked before it is indexed",
+              second == (2, 3) and token not in live and "[REDACTED:" in live, f"read {second}")
+
+        con = sqlite3.connect(db)
+        con.execute("INSERT INTO msgs (session_id, ts, cwd, project, role, text) VALUES (?,?,?,?,?,?)",
+                    ("s-loose", "2026-01-02T09:00:00Z", "/work/s-loose", "s-loose", "user",
+                     "the bilby keeps no pointer"))                 # held, though no list names it
+        con.execute("INSERT INTO indexed (session_id, path, mtime, nmsg) VALUES (?,?,?,?)",
+                    ("s-empty", os.path.join(data, "transcripts", "s-empty.jsonl"), 0, 0))   # listed, and holds nothing
+        opening = con.execute("SELECT min(rowid) FROM msgs WHERE session_id='s-live'").fetchone()[0]
+        con.execute("UPDATE msgs SET text='a stale line about the wombat' WHERE rowid=?", (opening,))
+        con.commit()
+        con.close()
+        os.remove(gone)
+        raw = open(db, "rb").read()
+        check("until it is rebuilt, the index holds a session as it was read",
+              found("quokka") == ["s-gone"] and found("stale") == ["s-live"]
+              and token in " ".join(texts("s-gone")) and token.encode() in raw and tail in raw)
+
+        held = texts("s-gone")
+        os.chmod(db, 0o644)                     # as a copy from elsewhere would have left it
+        res = sessions.rebuild_index(data) or {}
+        mode = os.stat(db).st_mode & 0o777      # read before the next search, which sets it as well
+        said = texts("s-gone")
+        check("a rebuild keeps the session whose transcript is gone",
+              found("quokka") == ["s-gone"] and len(said) == len(gone_said) and said[:1] == gone_said[:1],
+              f"{len(said)} of {len(gone_said)} messages")
+        check("message by message, as the index held them", said[:1] + said[2:] == held[:1] + held[2:])
+        check("and runs it through the rules of today",
+              said[1:2] == [redact.redact(held[1])[0]] and token not in " ".join(said))
+        check("a session the index holds without listing it is kept as well", found("bilby") == ["s-loose"])
+        check("a rebuild reads again a transcript that has not changed",
+              found("stale") == [] and found("wombat") == ["s-live"] and found("echidna") == ["s-other"])
+        told = tuple(res.get(k) for k in ("read_sessions", "read_messages", "kept_sessions", "kept_messages",
+                                          "masked", "forgotten_sessions", "set_aside"))
+        check("and says what it read, what it kept and what it masked",
+              told == (2, 3, 3, len(gone_said) + 1, 1, 0, None), f"got {told}")
+        raw = open(db, "rb").read()
+        check("what a rebuild masked is nowhere in the file afterwards",
+              token.encode() not in raw and tail not in raw)
+        check("the rebuilt file holds no freed pages", free_pages() == 0, f"{free_pages()} of them")
+        check("and is readable by its owner alone", os.name == "nt" or mode & 0o077 == 0, f"mode {oct(mode)}")
+
+        before = state()
+        real_rows, calls = sessions._rows, []
+
+        def stopping(rec, path):
+            calls.append(rec["session_id"])
+            if len(calls) == 2:
+                raise RuntimeError("the second transcript could not be read")
+            return real_rows(rec, path)
+        sessions._rows = stopping
+        try:
+            try:
+                sessions.rebuild_index(data)
+                stopped = False
+            except RuntimeError:
+                stopped = True
+        finally:
+            sessions._rows = real_rows
+        check("a rebuild that stops half-way leaves the index as it was", stopped and state() == before,
+              f"stopped: {stopped}; tables: {state()[-1]}")
+
+        writer = sqlite3.connect(db, isolation_level=None)
+        writer.execute("BEGIN IMMEDIATE")           # another process in the middle of a write
+        wait, sessions.REBUILD_WAIT = sessions.REBUILD_WAIT, 0.2
+        try:
+            try:
+                busy = sessions.rebuild_index(data)
+            except sqlite3.Error as e:
+                busy = e
+        finally:
+            sessions.REBUILD_WAIT = wait
+            writer.execute("ROLLBACK")
+            writer.close()
+        check("a rebuild that finds another process writing reports the index as unavailable",
+              busy is None, f"got {busy!r}")
+        check("and leaves it where it is, as it is", state() == before and not asides(), f"{asides()}")
+
+        def faulty(rec, path):
+            raise sqlite3.IntegrityError("a statement that failed, not a damaged file")
+        sessions._rows = faulty
+        try:
+            try:
+                sessions.rebuild_index(data)
+                passed_on = None
+            except sqlite3.Error as e:
+                passed_on = type(e).__name__
+        finally:
+            sessions._rows = real_rows
+        check("an error that is not damage is passed on, and the index is not moved aside",
+              passed_on == "IntegrityError" and state() == before and not asides(),
+              f"{passed_on}; set aside: {asides()}")
+
+        in_gone = len(gone_said) + 1
+        r = cli("--reindex")
+        check("the command line says what was read again and what was kept",
+              r.returncode == 0 and "indexed 3 messages across 2 session(s)" in r.stdout
+              and f"kept {in_gone} messages across 3 session(s) whose transcript is gone" in r.stdout,
+              (r.stdout + r.stderr).strip()[-200:])
+        r = cli("--prune")
+        check("--prune without --reindex is refused", r.returncode != 0 and "--prune goes with --reindex" in r.stderr,
+              (r.stdout + r.stderr).strip()[-200:])
+        check("and forgets nothing", found("quokka") == ["s-gone"] and found("bilby") == ["s-loose"])
+        size = os.path.getsize(db)
+        r = cli("--reindex", "--prune")
+        check("--reindex --prune forgets the sessions whose transcript is gone, and says so",
+              r.returncode == 0 and f"forgot {in_gone} messages across 3 session(s)" in r.stdout
+              and found("quokka") == [] and found("bilby") == [] and found("wombat") == ["s-live"],
+              (r.stdout + r.stderr).strip()[-200:])
+        listed = state()[1]
+        check("they are no longer listed", [row[0] for row in listed if len(row) == 3] == ["s-live", "s-other"],
+              f"{listed}"[:160])
+        raw = open(db, "rb").read()
+        check("and what they said is nowhere in the file afterwards",
+              b"quokka sleeps" not in raw and b"numbat walks" not in raw and free_pages() == 0
+              and len(raw) < size // 2, f"{len(raw)} bytes of {size}, {free_pages()} freed pages")
+
+        with open(db, "wb") as f:
+            f.write(b"this was an index once\n" * 300)
+        with open(db + "-journal", "wb") as f:
+            f.write(b"\0and this was its journal\n")        # a first byte of zero: SQLite leaves it where it is
+        probe, sessions._fts5 = sessions._fts5, lambda: False
+        try:
+            res = sessions.rebuild_index(data)
+        finally:
+            sessions._fts5 = probe
+        check("an index that cannot be read stays where it is when none can be built",
+              res is None and open(db, "rb").read(22) == b"this was an index once" and not asides(),
+              f"got {res}; set aside: {asides()}"[:200])
+        res = sessions.rebuild_index(data) or {}
+        try:
+            left = sessions.build_index(data)       # what the next search would still have to read
+        except sqlite3.Error as e:
+            left = str(e)
+        aside = res.get("set_aside") or ""
+        check("where one can be built, it is set aside, not deleted",
+              bool(aside) and os.path.exists(aside) and open(aside, "rb").read(22) == b"this was an index once",
+              f"got {res}"[:200])
+        check("with the journal found next to it",
+              bool(aside) and os.path.exists(aside + "-journal") and not os.path.exists(db + "-journal"))
+        check("and a new index is built from the transcripts on disk",
+              res.get("read_sessions") == 2 and found("wombat") == ["s-live"] and found("echidna") == ["s-other"],
+              f"got {res}"[:200])
+        check("which lists what it read, so that the next search reads nothing again", left == (0, 0),
+              f"read {left}")
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def test_session_listing():
+    """`mem.py sessions --list` shows the sessions active most recently, 20 of them unless told
+    otherwise. Its last line counted the rows it had printed: "20 session(s)" under an index of 263,
+    read right after a rebuild that promises to lose none. --limit 0, which is "all" in `mem.py
+    search`, listed nothing and called the index empty, and a row carried the day its session began
+    while the order is by the day it was last active."""
+    import re
+    import sessions
+    print("\nthe transcript index — a listing says how much there is")
+    data = tempfile.mkdtemp(prefix="mem-listing-")
+    cut = " session(s), most recent first — `--limit N` for more, `--limit 0` for all"
+
+    def session(sid, project, days):
+        """A transcript with one message on each of the days given, and the pointer to it."""
+        path = os.path.join(data, "transcripts", sid + ".jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            for i, day in enumerate(days):
+                role = "assistant" if i % 2 else "user"
+                text = "%s saw a wombat on %s" % (sid, day)
+                f.write(json.dumps({"type": role, "timestamp": "%sT10:%02d:00Z" % (day, i),
+                                    "message": {"role": role, "content": [{"type": "text", "text": text}]
+                                                if i % 2 else text}}) + "\n")
+        os.makedirs(os.path.join(data, "staging"), exist_ok=True)
+        with open(os.path.join(data, "staging", "sessions.jsonl"), "a") as f:
+            f.write(json.dumps({"session_id": sid, "transcript_path": path, "cwd": "/work/" + project}) + "\n")
+
+    def cli(*args):
+        return subprocess.run([sys.executable, os.path.join(PROJ, "mem.py"), "sessions"] + list(args),
+                              capture_output=True, text=True, env=dict(os.environ, MEM_DATA_DIR=data))
+
+    def listed(r):
+        """(the ids of the sessions a listing shows, in its order; its last line)."""
+        lines = r.stdout.splitlines()
+        return [m.group(1) for m in (re.search(r" msg  \[(.+)\]$", line) for line in lines) if m], (lines or [""])[-1]
+
+    def hits(r):
+        """The messages a search shows: the lines that name who spoke."""
+        return [line for line in r.stdout.splitlines() if re.search(r" · (user|assistant)  \[", line)]
+
+    def said(r):
+        return f"exit {r.returncode}: {(r.stdout + r.stderr)[-300:]!r}"
+
+    try:
+        r = cli("--list")
+        check("an index with no session says so",
+              r.returncode == 0 and r.stdout.strip() == "(no captured sessions yet)", said(r))
+
+        # Written in the order of their last day, which is not the order of their first.
+        session("long-run", "alpha", ["2026-01-05", "2026-02-10"])
+        session("one-day", "alpha", ["2026-02-01", "2026-02-01"])
+        session("middle", "beta", ["2026-01-20", "2026-01-25"])
+        session("early", "beta", ["2026-01-10"])
+        session("first", "gamma", ["2026-01-02"])
+        everyone = ["long-run", "one-day", "middle", "early", "first"]
+
+        r = cli("--list")
+        ids, last = listed(r)
+        check("the session active most recently is listed first", ids == everyone, f"got {ids}; {said(r)}")
+        check("when every session fits, the last line is their number", last == "5 session(s)", f"got {last!r}")
+        row = {i: line for line in r.stdout.splitlines() for i in everyone if line.endswith("[%s]" % i)}
+        check("a session of more than one day shows both ends of it",
+              row.get("long-run", "").startswith("2026-01-05 → 2026-02-10  alpha "), f"got {row.get('long-run')!r}")
+        check("a session of one day shows it once, and the columns still line up",
+              row.get("one-day", "").startswith("2026-02-01" + " " * 15 + "alpha "), f"got {row.get('one-day')!r}")
+
+        r = cli("--list", "--limit", "2")
+        ids, last = listed(r)
+        check("a listing cut short says how many sessions there are, and how to see them",
+              ids == everyone[:2] and last == "2 of 5" + cut, f"got {ids}, {last!r}")
+
+        r = cli("--list", "--limit", "0")
+        ids, last = listed(r)
+        check("--limit 0 lists every session", ids == everyone and last == "5 session(s)", f"got {ids}, {last!r}")
+
+        r = cli("--list", "--limit", "-1")
+        check("a negative --limit is refused, and nothing is listed",
+              r.returncode != 0 and not listed(r)[0] and "--limit" in r.stderr, said(r))
+
+        r = cli("--list", "--project", "beta", "--limit", "1")
+        ids, last = listed(r)
+        check("with --project, both numbers are that project's",
+              ids == ["middle"] and last == "1 of 2" + cut, f"got {ids}, {last!r}")
+
+        r = cli("--list", "--project", "delta")
+        check("a project with no session is named, not passed off as an empty index",
+              r.returncode == 0 and r.stdout.strip() == "(no sessions in project delta)", said(r))
+
+        r = cli("wombat", "--limit", "0")
+        check("a session search with --limit 0 shows every match",
+              len(hits(r)) == 8 and r.stdout.splitlines()[-1].startswith("8 message(s)"),
+              f"{len(hits(r))} shown; {said(r)}")
+        r = cli("wombat", "--limit", "3")
+        check("and stops at the number it is given", len(hits(r)) == 3, f"{len(hits(r))} shown; {said(r)}")
+        r = cli("wombat", "--limit", "-3")
+        check("a negative --limit is refused in a search too",
+              r.returncode != 0 and not hits(r) and "--limit" in r.stderr, said(r))
+
+        check("list_sessions returns every session at limit 0, and that many at a number",
+              [s["session_id"] for s in sessions.list_sessions(data, limit=0) or []] == everyone
+              and [s["session_id"] for s in sessions.list_sessions(data, limit=2) or []] == everyone[:2])
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def test_kept_figures():
+    """Two figures on the pages cost seconds each -- how many memories the code has moved on from,
+    and how large the SessionStart injection is -- and were worked out on every view: on a store of
+    3,700 memories the dashboard took thirteen seconds and the list eleven. They are worked out
+    once, kept, shown with their age, and worked out again behind the page when they grow old or
+    when what they depend on changes.
+
+    The memo this replaces was meant to do that for five seconds and never served once: it took
+    the time before the work, and the work took ten. So the clock is part of what is checked, with
+    a stand-in that moves when it is told to: nothing here sleeps to make a figure old."""
+    print("\nkept figures — what takes seconds is worked out once, shown with its age, redone behind the page")
+    data = new_store()
+    proj = os.path.join(os.path.dirname(data), "keptproj")
+    try:
+        _, cli, new, py, _ = _dups_tools(data)
+        helper = py(
+            "import mem_web, os, threading, time as real\n"
+            "os.environ.pop('MEM_WEB_KEEP', None)\n"
+            "class Clock:\n"
+            "    def __init__(self):\n"
+            "        self.now, self.asked, self.lock = 1000.0, {}, threading.Lock()\n"
+            "    def time(self):\n"
+            "        with self.lock:\n"
+            "            self.now += 0.001\n"
+            "            self.asked.setdefault(threading.current_thread().name, self.now)\n"
+            "            return self.now\n"
+            "    def __getattr__(self, name):\n"
+            "        return getattr(real, name)\n"
+            "clock = mem_web.time = Clock()\n"
+            "runs = []\n"
+            "def work():\n"
+            "    runs.append(threading.current_thread() is threading.main_thread())\n"
+            "    clock.now += 100          # the work takes longer than a figure is kept for\n"
+            "    return len(runs)\n"
+            "def settle(name):\n"
+            "    th = mem_web._KEPT[name]['thread']\n"
+            "    if th is not None:\n"
+            "        th.join(20)\n"
+            "out = {}\n"
+            "a = mem_web.kept('n', 'k1', work)\n"
+            "b = mem_web.kept('n', 'k1', work); settle('n')\n"
+            "out['kept'] = [a[0], b[0], list(runs), a[2], b[2]]\n"
+            "c = mem_web.kept('n', 'k2', work); settle('n')\n"
+            "d = mem_web.kept('n', 'k2', work); settle('n')\n"
+            "out['key'] = [c[0], c[2], d[0], d[2], list(runs)]\n"
+            "clock.now += 61\n"
+            "e = mem_web.kept('n', 'k2', work); settle('n')\n"
+            "f = mem_web.kept('n', 'k2', work); settle('n')\n"
+            "out['old'] = [e[0], e[2], f[0], f[2], len(runs)]\n"
+            "g = mem_web.kept('n', 'k2', work, fresh=True); settle('n')\n"
+            "out['fresh'] = [g[0], g[2], runs[-1], len(runs)]\n"
+            "os.environ['MEM_WEB_KEEP'] = '0'\n"
+            "h1 = mem_web.kept('n', 'k2', work); h2 = mem_web.kept('n', 'k2', work); settle('n')\n"
+            "out['none'] = [h1[0], h2[0], runs[-2:], len(runs)]\n"
+            "os.environ.pop('MEM_WEB_KEEP')\n"
+            "def boom():\n"
+            "    raise RuntimeError('no')\n"
+            "try:\n"
+            "    mem_web.kept('q', 'k', boom)\n"
+            "    first = 'no error'\n"
+            "except RuntimeError:\n"
+            "    first = 'raised'\n"
+            "q = mem_web.kept('q', 'k', work)\n"
+            "clock.now += 61\n"
+            "r = mem_web.kept('q', 'k', boom); settle('q')\n"
+            "s = mem_web.kept('q', 'k', work); settle('q')\n"
+            "u = mem_web.kept('q', 'k', work); settle('q')\n"
+            "out['errors'] = [first, q[0], r[0], r[2], s[0], s[2], u[0], u[2]]\n"
+            # Three views ask for a new figure while the first is still working it out.
+            "inside, most, entered, go, got = [0], [0], threading.Event(), threading.Event(), {}\n"
+            "guard = threading.Lock()\n"
+            "def slow():\n"
+            "    with guard:\n"
+            "        inside[0] += 1\n"
+            "        most[0] = max(most[0], inside[0])\n"
+            "    entered.set()\n"
+            "    go.wait(20)\n"
+            "    with guard:\n"
+            "        inside[0] -= 1\n"
+            "        runs.append(False)\n"
+            "        return len(runs)\n"
+            "def ask(who):\n"
+            "    got[who] = mem_web.kept('p', 'k', slow, fresh=True)[0]\n"
+            "views = dict((w, threading.Thread(target=ask, args=(w,), name=w)) for w in 'ABC')\n"
+            "before = len(runs)\n"
+            "views['A'].start()\n"
+            "entered.wait(20)\n"
+            "views['B'].start()\n"
+            "views['C'].start()\n"
+            "t0 = real.time()\n"
+            "while not set('BC') <= set(clock.asked) and real.time() - t0 < 20:\n"
+            "    real.sleep(0.01)\n"
+            "go.set()\n"
+            "for th in views.values():\n"
+            "    th.join(20)\n"
+            "out['together'] = [most[0], len(runs) - before, got.get('B') == got.get('C'), sorted(got)]\n"
+            # Two views that must each have a new figure, for different memories, wait through a run.
+            "held, release, each = threading.Event(), threading.Event(), {}\n"
+            "def holding():\n"
+            "    held.set()\n"
+            "    release.wait(20)\n"
+            "    runs.append(False)\n"
+            "    return 'k0'\n"
+            "def for_key(k):\n"
+            "    def run():\n"
+            "        runs.append(False)\n"
+            "        return k\n"
+            "    return run\n"
+            "def ask_for(who, k, how):\n"
+            "    each[who] = mem_web.kept('r', k, how, fresh=True)[0]\n"
+            "line = [threading.Thread(target=ask_for, args=('X', 'k0', holding), name='X'),\n"
+            "        threading.Thread(target=ask_for, args=('Y', 'k1', for_key('k1')), name='Y'),\n"
+            "        threading.Thread(target=ask_for, args=('Z', 'k2', for_key('k2')), name='Z')]\n"
+            "before = len(runs)\n"
+            "line[0].start()\n"
+            "held.wait(20)\n"
+            "line[1].start()\n"
+            "line[2].start()\n"
+            "t0 = real.time()\n"
+            "while not set('YZ') <= set(clock.asked) and real.time() - t0 < 20:\n"
+            "    real.sleep(0.01)\n"
+            "release.set()\n"
+            "for th in line:\n"
+            "    th.join(20)\n"
+            "out['apart'] = [each.get('Y'), each.get('Z'), len(runs) - before]\n"
+            "note, now = mem_web.kept_note, clock.time()\n"
+            "en = [note(now - 5, False), note(now - 125, True), note(now - 7300, False, 'measured', 'measuring again now')]\n"
+            "mem_web._ctx.lang = 'ro'\n"
+            "ro = [note(now - 5, False), note(now - 125, True), note(now - 7300, False, 'measured', 'measuring again now')]\n"
+            "knob = next(x for x in mem_web.SETTINGS if x['key'] == 'MEM_WEB_KEEP')\n"
+            "said = [mem_web.t(knob['label']) != knob['label'], mem_web.t(knob['help']) != knob['help']]\n"
+            "mem_web._ctx.lang = 'en'\n"
+            "out['words'] = [en, ro]\n"
+            "out['setting'] = [knob['default'], mem_web.keep_seconds(), knob['min'], said]\n"
+            "print(json.dumps(out))")
+        try:
+            got = json.loads(helper)
+        except ValueError:
+            check("the kept figures can be asked for", False, helper[:300])
+            return
+        check("a figure is worked out once, and the next view is given what was kept",
+              got.get("kept") == [1, 1, [True], False, False], str(got.get("kept")))
+        check("a change in what a figure depends on has it worked out again, behind the page",
+              got.get("key") == [1, True, 2, False, [True, False]], str(got.get("key")))
+        check("a figure older than it is kept for is worked out again, behind the page",
+              got.get("old") == [2, True, 3, False, 3], str(got.get("old")))
+        check("the view that must not show an old figure waits for a new one",
+              got.get("fresh") == [4, False, True, 4], str(got.get("fresh")))
+        check("with nothing kept, every view works its figure out and waits for it",
+              got.get("none") == [5, 6, [True, True], 6], str(got.get("none")))
+        check("a run that failed leaves what was kept, and the next view asks again",
+              got.get("errors") == ["raised", 7, 7, True, 7, True, 8, False], str(got.get("errors")))
+        check("one view at a time works a figure out, and a view that waited through a run is given the next",
+              got.get("together") == [1, 2, True, ["A", "B", "C"]], str(got.get("together")))
+        check("a view that must have a new figure is not given one worked out for other memories",
+              got.get("apart") == ["k1", "k2", 3], str(got.get("apart")))
+        check("a kept figure is shown with its age, in the language of the page",
+              got.get("words") == [["checked just now", "checked 2 min ago, checking again now", "measured 2 h ago"],
+                                   ["verificat chiar acum", "verificat acum 2 min, se verifica din nou acum",
+                                    "masurat acum 2 h"]], str(got.get("words")))
+        check("how long a figure is kept is a setting, with the default the pages use, described in their language",
+              got.get("setting") == ["60", 60.0, 0, [True, True]], str(got.get("setting")))
+
+        # The pages themselves, on a store with one memory whose file is gone, with the two things
+        # that cost seconds counted: the drift check and the run of the hook.
+        os.makedirs(proj, exist_ok=True)
+        rid = new("fact", "project:keptproj", "kept: anchored to a file that is gone", "--files", "gone.py")
+        pages = py(
+            "import mem_web, os, re, time\n"
+            "os.environ.pop('MEM_WEB_KEEP', None)\n"
+            # The clock the pages read stands almost still. With the real one, a machine slow
+            # enough to take a minute over these views would see a figure grow old in the middle
+            # of them, and the counts below would be one run off on code that is right.
+            "class Still:\n"
+            "    now = time.time()\n"
+            "    def time(self):\n"
+            "        Still.now += 0.001\n"
+            "        return Still.now\n"
+            "    def __getattr__(self, name):\n"
+            "        return getattr(time, name)\n"
+            "mem_web.time = Still()\n"
+            "n = {'drift': 0, 'hook': 0}\n"
+            "real_drift, real_hook = mem.check_drift, mem_web.run_injection\n"
+            "def drift(*a, **k):\n"
+            "    n['drift'] += 1\n"
+            "    return real_drift(*a, **k)\n"
+            "def hook(*a, **k):\n"
+            "    n['hook'] += 1\n"
+            "    return real_hook(*a, **k)\n"
+            "mem.check_drift, mem_web.run_injection = drift, hook\n"
+            "def settle():\n"
+            "    for e in list(mem_web._KEPT.values()):\n"
+            "        if e['thread'] is not None:\n"
+            "            e['thread'].join(60)\n"
+            "def row(rows, label):\n"
+            "    return next((r[2] for r in rows if r[0] == label), '')\n"
+            "out = {}\n"
+            "one = mem_web.health_checks(); settle()\n"
+            "two = mem_web.health_checks(); settle()\n"
+            "out['dash'] = [dict(n), row(two, 'Code drift'), row(two, 'SessionStart injection')]\n"
+            "page = mem_web.page_memories({}); settle()\n"
+            "pill = re.search(r'<a class=\"warn\"[^>]*>', page)\n"
+            "out['list'] = [dict(n), pill.group(0) if pill else '']\n"
+            "mem_web.page_memories({'drift': ['1']}); mem_web.page_memories({'drift': ['1']}); settle()\n"
+            "out['view'] = dict(n)\n"
+            "mem.add_memory('fact', 'project:keptproj', 'kept: one more memory', 'body', source='test')\n"
+            "three = mem_web.health_checks(); settle()\n"
+            "four = mem_web.health_checks(); settle()\n"
+            "out['store'] = [dict(n), 'measuring again now' in row(three, 'SessionStart injection'),\n"
+            "                'measuring again now' in row(four, 'SessionStart injection')]\n"
+            "with open(mem.LOCAL_ENV, 'a', encoding='utf-8') as f:\n"
+            "    f.write('MEM_INJECT_TITLE=100\\n')\n"
+            "os.utime(mem.LOCAL_ENV, (time.time() + 5, time.time() + 5))\n"
+            "mem_web.health_checks(); settle()\n"
+            "out['settings'] = dict(n)\n"
+            "mem._set_files(sys.argv[1], 'gone.py, other.py')\n"
+            "six = mem_web.health_checks(); settle()\n"
+            "seven = mem_web.health_checks(); settle()\n"
+            "out['anchor'] = [dict(n), 'checking again now' in row(six, 'Code drift'), row(seven, 'Code drift')]\n"
+            "print(json.dumps(out))", rid)
+        try:
+            got = json.loads(pages)
+        except ValueError:
+            check("the pages with kept figures can be asked for", False, pages[:300])
+            return
+        dash = got.get("dash") or [None, "", ""]
+        check("two views of the dashboard check the code once and run the hook once",
+              dash[0] == {"drift": 1, "hook": 1}, str(dash[0]))
+        check("the dashboard says how old its drift count is",
+              dash[1] == "1 anchored · 1 worth re-reading · checked just now", str(dash[1]))
+        check("the dashboard says how old its injection sizes are",
+              dash[2].endswith(" · measured just now"), str(dash[2]))
+        shown = got.get("list") or [None, ""]
+        check("the list shows the kept drift count, with its age on the pill",
+              shown[0] == {"drift": 1, "hook": 1} and 'title="checked just now"' in shown[1], str(shown))
+        check("the view that lists the drifted memories checks every time it is asked",
+              got.get("view") == {"drift": 3, "hook": 1}, str(got.get("view")))
+        check("a change in the store has the injection measured again, behind the page",
+              got.get("store") == [{"drift": 3, "hook": 2}, True, False], str(got.get("store")))
+        check("a change in the settings has the injection measured again",
+              got.get("settings") == {"drift": 3, "hook": 3}, str(got.get("settings")))
+        check("a memory that was re-anchored has the code checked again, behind the page",
+              got.get("anchor") == [{"drift": 4, "hook": 4}, True,
+                                    "1 anchored · 1 worth re-reading · checked just now"], str(got.get("anchor")))
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+        shutil.rmtree(proj, ignore_errors=True)
+
+
+def test_links_page():
+    """The Links page reads its suggestions from the table of alike pairs that is kept for the
+    Duplicates page, instead of comparing every vector with every other on each view.
+
+    Measured on a store of 3,700 memories: the comparing was 26 of the page's 26.5 seconds, and it
+    stopped at the first 1,500 vectors, so no memory written in the two months before was ever
+    suggested. From the table the same pairs take 0.08 seconds, and every memory is seen."""
+    print("\nlinks page — suggestions are read from the table of alike pairs")
+    import re
+    import urllib.parse
+    import urllib.request
+    data, port = new_store(), _free_port()
+    srv = None
+    try:
+        env, cli, new, py, plant = _dups_tools(data)
+        env = dict(env, MEM_WEB_PORT=str(port))
+        env.pop("MEM_UI_LANG", None)
+        env.pop("MEM_SUGGEST_THRESHOLD", None)
+        made = py("ids = [mem.add_memory('fact', 'project:links', 'links: notes about the ' + w, 'what is known about the ' + w,\n"
+                  "                      source='test')\n"
+                  "       for w in ('tarball', 'reports', 'tables', 'backups', 'router', 'printer', 'ledger', 'camera',\n"
+                  "                 'invoice', 'antenna')]\n"
+                  "print(json.dumps(ids))")
+        try:
+            ids = json.loads(made)
+        except ValueError:
+            check("the memories of the links page test are written", False, made[:300])
+            return
+
+        def axis(n, *also):
+            v = [0.0] * 10
+            v[n] = 1.0
+            for k, x in also:
+                v[n], v[k] = x, round((1 - x * x) ** 0.5, 4)
+            return v
+
+        def pair(i, j, sim):
+            return sorted((ids[i], ids[j])) + [sim]
+
+        # Five pairs, each on axes of its own, so that nothing else is alike: one to suggest, one
+        # already linked, one dismissed, one with a retired half, and one alike only a little.
+        planted = plant({ids[0]: axis(0), ids[1]: axis(0, (1, 0.9)), ids[2]: axis(2), ids[3]: axis(2, (3, 0.95)),
+                         ids[4]: axis(4), ids[5]: axis(4, (5, 0.85)), ids[6]: axis(6), ids[7]: axis(6, (7, 0.99)),
+                         ids[8]: axis(8), ids[9]: axis(8, (9, 0.7))})
+        check("the vectors of the links page test are in place", planted == "ok", planted)
+        settled = py("import mem_web\n"
+                     "ids = json.loads(sys.argv[1])\n"
+                     "mem._edit_list_meta(ids[2], 'related-to', add=[ids[3]])\n"
+                     "mem.supersede_memory(ids[7], reason='reworded')\n"
+                     "print(mem_web.dismiss_pair(ids[4], ids[5]))", json.dumps(ids))
+        check("the links page test has its linked, dismissed and retired memories", settled == "True", settled)
+
+        first = py("import mem_web, os\n"
+                   "os.environ.pop('MEM_SUGGEST_THRESHOLD', None)\n"
+                   "def pairs(**kw):\n"
+                   "    found, waiting = mem_web.suggested_links(**kw)\n"
+                   "    return [[p['a'], p['b'], round(p['sim'], 2)] for p in found], waiting\n"
+                   "out = {'first': pairs(), 'one': pairs(limit=1)}\n"
+                   "os.environ['MEM_SUGGEST_THRESHOLD'] = '0.80'\n"
+                   "out['high'] = pairs()\n"
+                   "os.environ['MEM_SUGGEST_THRESHOLD'] = '0.5'\n"
+                   "out['floor'] = [mem_web.suggest_threshold(), 'value=\"0.60\"' in mem_web.page_links({})]\n"
+                   "os.environ.pop('MEM_SUGGEST_THRESHOLD')\n"
+                   "real = mem.sim_sync\n"
+                   "mem.sim_sync = lambda budget=None: (0, 7)\n"
+                   "page = mem_web.page_links({})\n"
+                   "mem_web._ctx.lang = 'ro'\n"
+                   "page_ro = mem_web.page_links({})\n"
+                   "mem_web._ctx.lang = 'en'\n"
+                   "mem.sim_sync = real\n"
+                   "out['waiting'] = ['7 memories still to compare' in page, '7 memorii mai sunt de comparat' in page_ro,\n"
+                   "                  'still to compare' in mem_web.page_links({})]\n"
+                   "print(json.dumps(out))")
+        try:
+            got = json.loads(first)
+        except ValueError:
+            check("the suggestions of the links page can be asked for", False, first[:300])
+            return
+        # Nothing had compared the planted vectors before this: that the pairs are there at all is
+        # the comparing having been done on the way.
+        check("vectors the embedder left are compared before the pairs are read",
+              bool((got.get("first") or [[]])[0]) and (got.get("first") or [0, 1])[1] == 0, str(got.get("first")))
+        check("the pairs suggested are the unlinked ones, the most alike first",
+              got.get("first") == [[pair(0, 1, 0.9), pair(8, 9, 0.7)], 0], str(got.get("first")))
+        check("no more pairs are given than were asked for",
+              got.get("one") == [[pair(0, 1, 0.9)], 0], str(got.get("one")))
+        check("a higher threshold leaves only the pairs that reach it",
+              got.get("high") == [[pair(0, 1, 0.9)], 0], str(got.get("high")))
+        check("a threshold set below the floor of the table reads from the floor, and the page says so",
+              got.get("floor") == [0.6, True], str(got.get("floor")))
+        check("the page says how many memories are still to be compared, and only when some are",
+              got.get("waiting") == [True, True, False], str(got.get("waiting")))
+
+        srv = _serve(data, port, env=env)
+        if not _answers(port, srv):
+            check("web UI starts for the links page", False, "server never answered")
+            return
+        base = f"http://127.0.0.1:{port}"
+        try:
+            token = open(os.path.join(data, "staging", ".csrf"), encoding="utf-8").read().strip()
+        except OSError:
+            token = ""
+
+        def get(path):
+            try:
+                return urllib.request.urlopen(base + path, timeout=30).read().decode("utf-8", "replace")
+            except Exception as e:
+                return f"no answer: {e}"
+
+        def post(**fields):
+            req = urllib.request.Request(base + "/links", data=urllib.parse.urlencode(fields).encode(),
+                                         headers={"X-Requested-With": "XMLHttpRequest"})
+            try:
+                return json.loads(urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "replace"))
+            except Exception as e:
+                return {"ok": False, "error": f"no answer: {e}"}
+
+        def shown(html):
+            return [sorted(p) for p in re.findall(r'<li data-a="([^"]+)" data-b="([^"]+)"', html)]
+
+        html = get("/links")
+        check("the page is served with its suggestions and the lowest threshold it takes",
+              shown(html) == [pair(0, 1, 0)[:2], pair(8, 9, 0)[:2]] and 'min="0.60"' in html
+              and 'value="0.62"' in html, f"{shown(html)} {html[:120]!r}")
+        low = post(csrf=token, action="threshold", value="0.5")
+        check("a threshold below the floor of the table is saved as the floor",
+              low.get("ok") is True and low.get("value") == "0.60", str(low))
+        high = post(csrf=token, action="threshold", value="0.8")
+        html = get("/links")
+        check("the threshold saved from the page is the one the next view reads",
+              high.get("value") == "0.80" and shown(html) == [pair(0, 1, 0)[:2]] and 'value="0.80"' in html,
+              f"{high} {shown(html)}")
+
+        # The table is what is read: a pair written there is offered, whatever the vectors would
+        # say if they were compared again -- which is the work the page no longer does.
+        table = py("import mem_web, os, sqlite3\n"
+                   "os.environ.pop('MEM_SUGGEST_THRESHOLD', None)\n"
+                   "lo, hi = sorted(json.loads(sys.argv[1]))\n"
+                   "con = sqlite3.connect(mem.embed_path())\n"
+                   "con.execute('INSERT OR REPLACE INTO sim (a, b, s) VALUES (?, ?, ?)', (lo, hi, 0.97))\n"
+                   "con.commit()\n"
+                   "con.close()\n"
+                   "found = mem_web.suggested_links()[0]\n"
+                   "print(json.dumps([[p['a'], p['b'], round(p['sim'], 2)] for p in found[:1]]))",
+                   json.dumps([ids[0], ids[8]]))
+        check("the suggestions are read from the table, not worked out again from the vectors",
+              table == json.dumps([pair(0, 8, 0.97)]), table[:200])
+    finally:
+        if srv is not None:
+            srv.terminate()
+            try:
+                srv.wait(timeout=10)
+            except Exception:
+                srv.kill()
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def test_server_start():
+    """The suite's own way of starting a web server, and of waiting for it.
+
+    On a machine that was busy with something else the suite failed on code nobody had changed,
+    each time in another test, with "server never answered" -- while the server was up and
+    listening. The wait asked for the dashboard, which runs the SessionStart hook for its health
+    figures (several Python processes for one view), gave it a second, hung up and asked again,
+    sixty times: under load no try lasted long enough, and every abandoned one left the server
+    more to do. And since that hook starts a web server when nothing answers on the port, a test
+    that had stopped its server could get another one back, detached, on a port and a data folder
+    it was done with.
+
+    None of it takes a busy machine to check: a stand-in answers as slowly as it is told to, and
+    the hook is asked what it would start with the means of starting it taken away."""
+    print("\ntest servers — a busy machine does not make one look dead, or leave one behind")
+    import http.server
+    import threading
+    import time
+
+    asked, slow = [], {}
+
+    class StandIn(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            time.sleep(slow.get(self.path, 0))
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+            except OSError:
+                pass                    # the caller has hung up
+
+        def log_message(self, *a):
+            pass
+
+    class Quiet(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):
+            pass                        # a caller that hung up is not news here
+
+    httpd = Quiet(("127.0.0.1", 0), StandIn)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    try:
+        slow["/"] = 3.0
+        up = _answers(port, window=20)
+        check("a server is seen to be up without its dashboard being asked for",
+              up and "/" not in asked, f"answered: {up}; asked for {asked}")
+
+        del asked[:]
+        slow["/poll"] = 1.5
+        up = _answers(port, window=20)
+        check("a request that got through is waited for, not sent again",
+              up and asked == ["/poll"], f"answered: {up}; asked for {asked}")
+
+        slow["/poll"] = 0
+        check("a server that has exited is not taken for whoever answers on its port",
+              _answers(port, gone, window=20) is False, "the stand-in's answer was taken for it")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # The wait gives up. Asked from a thread, so that a wait that never did would fail this check
+    # instead of hanging the suite.
+    verdict, nobody = [], _free_port()
+    waiter = threading.Thread(target=lambda: verdict.append(_answers(nobody, window=0.5)), daemon=True)
+    waiter.start()
+    waiter.join(30)
+    check("the wait for a server ends when its window does", verdict == [False],
+          f"answered: {verdict}" if verdict else "still waiting, long after its window")
+
+    # What the hook would start, asked of the hook itself with Popen taken out of its hands. With
+    # the environment a test server runs in: nothing. Without the switch: a server, on a port where
+    # nobody answers -- which is what makes the first answer mean something.
+    data, silent = tempfile.mkdtemp(prefix="mem-guard-"), _free_port()
+    ask = ("import importlib.util, json, subprocess, sys\n"
+           "started = []\n"
+           "subprocess.Popen = lambda argv, **kw: started.append(argv[1:])\n"
+           "spec = importlib.util.spec_from_file_location('hook', sys.argv[1])\n"
+           "hook = importlib.util.module_from_spec(spec)\n"
+           "spec.loader.exec_module(hook)\n"
+           "hook.ensure_web_server()\n"
+           "print(json.dumps(started))")
+
+    def would_start(env):
+        r = subprocess.run([sys.executable, "-c", ask, os.path.join(PROJ, "hooks", "session_start.py")],
+                           capture_output=True, text=True, env=env)
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            return (r.stdout + r.stderr)[-300:]
+
+    try:
+        ours = _server_env(data, silent)
+        got = would_start({k: v for k, v in ours.items() if k != "MEM_WEB_AUTOSTART"})
+        check("left to itself, the hook starts a web server where none answers",
+              isinstance(got, list) and len(got) == 1 and got[0][-1:] == ["serve"], str(got)[:200])
+        got = would_start(ours)
+        check("in the environment of a test server it starts none", got == [], str(got)[:200])
+
+        # The page runs the hook too, for the sizes on the dashboard and for the preview, and the
+        # server it runs in has no such switch in its environment: a server started by a session
+        # is the usual case. So the switch is the page's to add. Asked of the hook again, in the
+        # environment the page hands it -- taken from the page with the run itself left out.
+        probe = ("import json, os, subprocess, sys\n"
+                 "sys.path.insert(0, sys.argv[1])\n"
+                 "import mem_web\n"
+                 "handed = []\n"
+                 "def fake(argv, **kw):\n"
+                 "    handed.append(dict(os.environ if kw.get('env') is None else kw['env']))\n"
+                 "    return subprocess.CompletedProcess(argv, 0, '', '')\n"
+                 "subprocess.run = fake\n"
+                 "mem_web.run_injection(os.getcwd(), 'health')\n"
+                 "print(json.dumps(handed))")
+        r = subprocess.run([sys.executable, "-c", probe, PROJ], capture_output=True, text=True,
+                           env={k: v for k, v in ours.items() if k != "MEM_WEB_AUTOSTART"})
+        try:
+            handed = json.loads(r.stdout)
+        except ValueError:
+            handed = []
+        got = [would_start(env) for env in handed[:1]] + [env == handed[0] for env in handed[1:]]
+        check("a run of the hook that the page asks for starts no web server",
+              bool(got) and got[0] == [] and all(got[1:]), (str(got) + r.stderr)[-300:])
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
 
 
 MUTATIONS = [
@@ -3738,6 +5032,21 @@ MUTATIONS = [
      '2[abxy]?', '2never'),
     ("a prefixed provider key is masked", "redact.py",
      '(?:proj|svcacct|admin|ant|or)-', '(?:never)-'),
+    ("a token in two parts joined by a colon is masked", "redact.py",
+     'bsk-lm-[A-Za-z0-9]{4,}:', 'bsk-never-[A-Za-z0-9]{4,}:'),
+    ("the token in two parts is masked before the patterns that stop at its colon", "redact.py",
+     '    ("LLM_API_KEY", re.compile(r"\\bsk-lm-[A-Za-z0-9]{4,}:[A-Za-z0-9_\\-]{16,}")),\n'
+     '    ("API_KEY", re.compile(\n'
+     '        r"(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key)\\s*[:=]\\s*[\'\\"]?[A-Za-z0-9_\\-]{16,}", re.I)),\n'
+     '    ("BEARER_TOKEN", re.compile(r"\\bBearer\\s+[A-Za-z0-9_\\-.=]{20,}")),\n',
+     '    ("API_KEY", re.compile(\n'
+     '        r"(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key)\\s*[:=]\\s*[\'\\"]?[A-Za-z0-9_\\-]{16,}", re.I)),\n'
+     '    ("BEARER_TOKEN", re.compile(r"\\bBearer\\s+[A-Za-z0-9_\\-.=]{20,}")),\n'
+     '    ("LLM_API_KEY", re.compile(r"\\bsk-lm-[A-Za-z0-9]{4,}:[A-Za-z0-9_\\-]{16,}")),\n'),
+    ("the second half of a token in two parts is sixteen characters or more", "redact.py",
+     ':[A-Za-z0-9_\\-]{16,}")),\n    ("API_KEY"', ':[A-Za-z0-9_\\-]{1,}")),\n    ("API_KEY"'),
+    ("scan() names a label once", "redact.py",
+     "        if label not in labels and rx.search(text):", "        if rx.search(text):"),
     ("a fine-grained GitHub token is masked", "redact.py",
      '|github_pat_[A-Za-z0-9_]{40,}', ''),
     ("the rules run on text that holds only a Romanian keyword", "redact.py",
@@ -3812,6 +5121,259 @@ MUTATIONS = [
      '        entry["_meta"] = t["_meta"]', "        pass"),
     ("the agent guide fits what Claude Code keeps of MCP instructions", "MEM0RY4AI.md",
      "## Reading a memory\n", "## Reading a memory\n" + "(padding) " * 30 + "\n"),
+    # --- the transcript index
+    ("a transcript index that cannot be opened is not deleted", "sessions.py",
+     'if "no such module" in str(e) and os.path.exists(db) and os.path.getsize(db) == 0:',
+     "if os.path.exists(db):"),
+    ("a secret in a transcript is masked before it is indexed", "sessions.py",
+     "                    text = redact.redact(text)[0]", "                    pass"),
+    ("a rebuild reads the transcripts on disk again", "sessions.py",
+     'con.executemany(_INSERT % "msgs_next", rows)', "pass"),
+    ("a rebuild lists the sessions it read", "sessions.py",
+     'con.execute(_LISTED, (rec["session_id"], path, mtime, len(rows)))', "pass"),
+    ("a rebuild keeps the sessions whose transcript is gone", "sessions.py",
+     'con.execute(_INSERT % "msgs_next", row)', "pass"),
+    ("a session that is kept is run through the rules of today", "sessions.py",
+     "text = redact.redact(row[5])[0]", "text = row[5]"),
+    ("a rebuild is one transaction", "sessions.py",
+     'con.execute("BEGIN IMMEDIATE")', 'con.execute("SELECT 1")'),
+    ("the file is rebuilt after the index", "sessions.py",
+     'con.execute("VACUUM")', 'con.execute("SELECT 1")'),
+    ("a rebuilt index is readable by its owner alone", "sessions.py",
+     "os.chmod(db, 0o600)", "pass"),
+    ("a rebuild that finds the index locked does not take it for a damaged one", "sessions.py",
+     "except sqlite3.OperationalError:          # no FTS5, or another process is using it: nothing was changed",
+     "except sqlite3.InterfaceError:"),
+    ("an error that is not damage does not move the index aside", "sessions.py",
+     "if type(e) is not sqlite3.DatabaseError:", "if False:"),
+    ("an index that cannot be read stays where it is when none can be built", "sessions.py",
+     "if not _fts5():", "if False:"),
+    ("an index that cannot be read is set aside, not deleted", "sessions.py",
+     "os.replace(db, aside)", "os.remove(db)"),
+    ("--prune forgets the sessions whose transcript is gone", "sessions.py",
+     "if prune:", "if False:"),
+    ("--prune reaches the rebuild", "mem.py",
+     "sessions.rebuild_index(DATA, prune=a.prune)", "sessions.rebuild_index(DATA)"),
+    ("--prune is refused without --reindex", "mem.py",
+     "if a.prune and not a.reindex:", "if False:"),
+    # --- who listens on a port (uninstall.py): the socket table first on macOS, lsof behind it
+    # Back to lsof alone, which waits for every folder a process holds open on a slow share.
+    ("on macOS the socket table is asked before lsof", "uninstall.py",
+     '    if sys.platform == "darwin":', "    if False:"),
+    ("what netstat says is the answer, also when it says nobody listens", "uninstall.py",
+     "        if found is not None:\n            return found",
+     "        if found:\n            return found"),
+    ("a netstat that failed is not believed", "uninstall.py",
+     "_netstat_listeners(r.stdout, port) if r.returncode == 0 else None",
+     "_netstat_listeners(r.stdout, port)"),
+    ("a netstat that cannot be run does not mean the port is free", "uninstall.py",
+     "        except (OSError, subprocess.SubprocessError):\n            found = None",
+     "        except (OSError, subprocess.SubprocessError):\n            found = []"),
+    ("a listing that cannot be read does not mean the port is free", "uninstall.py",
+     '            or head[3:8] != ["Local", "Address", "Foreign", "Address", "(state)"]):\n        return None',
+     '            or head[3:8] != ["Local", "Address", "Foreign", "Address", "(state)"]):\n        return []'),
+    ("only a listening socket is a listener", "uninstall.py",
+     ' or f[5] != "LISTEN":', ":"),
+    ("the port is matched whole", "uninstall.py",
+     '        if f[3].rpartition(".")[2] != str(port):', "        if not f[3].endswith(str(port)):"),
+    ("the pid is counted from the end of the row", "uninstall.py",
+     'r".*:(\\d+)", f[-back])', 'r".*:(\\d+)", f[least - back])'),
+    ("a row shorter than the heading says is not indexed into", "uninstall.py",
+     " if len(f) >= least else None", ""),
+    ("a row that cannot be read is not skipped as if nobody listened", "uninstall.py",
+     "        if not m or not int(m.group(1)):\n            return None",
+     "        if not m or not int(m.group(1)):\n            continue"),
+    ("pid 0 is not handed on as a process", "uninstall.py",
+     "        if not m or not int(m.group(1)):", "        if not m:"),
+    ("a listener shown on two rows is one pid", "uninstall.py",
+     "        if int(m.group(1)) not in found:\n            found.append(int(m.group(1)))",
+     "        if True:\n            found.append(int(m.group(1)))"),
+    # --- the listing of sessions (mem.py, sessions.py): how many there are, --limit 0, both dates
+    ("--limit 0 lists every session", "sessions.py",
+     "    return out[:limit] if limit else out", "    return out[:limit]"),
+    ("a session search with no limit does not stop at its first match", "sessions.py",
+     "        if limit and len(out) >= limit:", "        if len(out) >= limit:"),
+    ("the listing is cut at --limit", "mem.py",
+     "        shown = rows[:a.limit] if a.limit else rows", "        shown = rows"),
+    ("--limit 0 does not cut the listing down to nothing", "mem.py",
+     "        shown = rows[:a.limit] if a.limit else rows", "        shown = rows[:a.limit]"),
+    ("the last line counts the sessions there are, not the rows shown", "mem.py",
+     "{len(shown)} of {len(rows)} session(s)", "{len(shown)} of {len(shown)} session(s)"),
+    ("a listing cut short says so", "mem.py",
+     "        if len(shown) < len(rows):", "        if False:"),
+    ("a negative --limit is refused", "mem.py",
+     "    if a.limit < 0:", "    if False:"),
+    ("a project with no session is not passed off as an empty index", "mem.py",
+     'print(f"(no sessions in project {a.project})" if a.project else "(no captured sessions yet)")',
+     'print("(no captured sessions yet)")'),
+    ("a session of more than one day shows both ends of it", "mem.py",
+     "if began and ended != began else", "if False else"),
+    ("a session of one day shows its date once", "mem.py",
+     "if began and ended != began else", "if began else"),
+    ("a single date is as wide as two", "mem.py",
+     'f"{ended or began:23}"', 'f"{ended or began}"'),
+    ("the listing is in the order of last activity", "sessions.py",
+     'out.sort(key=lambda s: s["end"], reverse=True)', 'out.sort(key=lambda s: s["start"], reverse=True)'),
+    ("--project narrows the listing", "sessions.py",
+     "            if project and proj != project:\n                continue",
+     "            if False:\n                continue"),
+    ("the dashboard lists what the health checks found", "mem_web.py",
+     "    health = health_checks()\n", "    health = []\n"),
+    # The five below name this file: they take a rule out of the way the tests start a web server
+    # and wait for it. The first place each text is found is the helper, not its line here.
+    ("a test server is not asked for its dashboard to see that it is up", "tests/test_guards.py",
+     'urllib.request.urlopen(f"http://127.0.0.1:{port}/poll", timeout=left).read()',
+     'urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=left).read()'),
+    ("a request that reached a test server is waited for", "tests/test_guards.py",
+     "timeout=left).read()", "timeout=min(left, 1.0)).read()"),
+    ("a test server that has exited is not waited for", "tests/test_guards.py",
+     "        if proc is not None and proc.poll() is not None:\n            return False",
+     "        if False:\n            return False"),
+    ("the wait for a test server ends when its window does", "tests/test_guards.py",
+     "        if left <= 0:\n            return False",
+     "        if False:\n            return False"),
+    ("a test server cannot have the hook start another", "tests/test_guards.py",
+     'MEM_WEB_PORT=str(port),\n                MEM_WEB_AUTOSTART="0")',
+     "MEM_WEB_PORT=str(port))"),
+    # ----- a project's files are the ones git calls its own (drift)
+    # The walk comes back for "where did this file go": a copy in a checkout nested in the project,
+    # or in a folder git is told to ignore, is then where the project's file "moved to".
+    ("a file that moved is looked for among the project's own files", "mem.py",
+     "                        basenames = _basename_index(proj, own_files())",
+     "                        basenames = _basename_index(proj)"),
+    ("what git is told to ignore is not the project's", "mem.py",
+     '"--cached", "--others", "--exclude-standard"],',
+     '"--cached", "--others"],'),
+    ("a new file that is not ignored is the project's before it is committed", "mem.py",
+     '"--cached", "--others", "--exclude-standard"],',
+     '"--cached"],'),
+    ("a checkout nested in the project is not one of its files", "mem.py",
+     ' if p and not p.endswith("/")]',
+     " if p]"),
+    ("a file in the middle of a merge is listed once", "mem.py",
+     "    return list(dict.fromkeys(listed))",
+     "    return listed"),
+    ("a file git lists and the folder no longer has is gone", "mem.py",
+     "        if os.path.lexists(full) and not os.path.isdir(full):",
+     "        if True:"),
+    ("the files of a project are asked of git once per check", "mem.py",
+     "            if not own:\n                own.append(",
+     "            if True:\n                own.append("),
+    ("a project with no symbol to look for is not asked for its files", "mem.py",
+     "            listed = own_files() if claimed else None",
+     "            listed = own_files()"),
+    ("a project without a history is not searched for symbols", "mem.py",
+     "                            if listed is not None else ())",
+     "                            if listed is not None else set(claimed))"),
+    ("where git has no list the folder is still walked", "mem.py",
+     "    if files is None:\n        for dirpath, dirnames, filenames in os.walk(proj):",
+     "    if files is None:\n        for dirpath, dirnames, filenames in ():"),
+    # ----- figures that take seconds are kept, and shown with their age (web UI)
+    # The first is the memo this replaced: it took the time before the work, the work took ten
+    # seconds, the memo kept for five -- so nothing was ever served from it.
+    ("a kept figure is as old as the end of the work that made it", "mem_web.py",
+     "e.update(have=True, key=key, val=val, at=time.time(), began=began)",
+     "e.update(have=True, key=key, val=val, at=began, began=began)"),
+    ("a kept figure is redone when what it depends on changes", "mem_web.py",
+     '            if e["key"] == key and 0 <= asked - e["at"] < keep:',
+     '            if 0 <= asked - e["at"] < keep:'),
+    ("a kept figure is redone when it grows old", "mem_web.py",
+     '            if e["key"] == key and 0 <= asked - e["at"] < keep:',
+     '            if e["key"] == key:'),
+    ("the view that must show a new figure is not given a kept one", "mem_web.py",
+     '        if e["have"] and keep and not fresh:',
+     '        if e["have"] and keep:'),
+    ("with nothing kept every view works its figure out", "mem_web.py",
+     "            must_be_new = fresh or not keep",
+     "            must_be_new = fresh"),
+    ("one view at a time works a figure out", "mem_web.py",
+     "    with lock:\n        with _KEPT_GUARD:\n            # While this caller waited",
+     "    if True:\n        with _KEPT_GUARD:\n            # While this caller waited"),
+    ("a view that waited through a run is not given one that began before it asked", "mem_web.py",
+     '(e["began"] >= asked and e["key"] == key)',
+     '(e["at"] >= asked and e["key"] == key)'),
+    ("views that waited through the same run share the next one", "mem_web.py",
+     '((e["began"] >= asked and e["key"] == key) or not must_be_new)',
+     "(not must_be_new)"),
+    ("a view that waited is given another's run only if it was for the same memories", "mem_web.py",
+     '(e["began"] >= asked and e["key"] == key)',
+     '(e["began"] >= asked)'),
+    ("a run behind the page that has ended lets the next one start", "mem_web.py",
+     '            _KEPT[name]["busy"] = False',
+     "            pass"),
+    ("the drift count is checked again when a memory is re-anchored", "mem_web.py",
+     '    return kept("drift", key, lambda: mem.check_drift(records), fresh=fresh)',
+     '    return kept("drift", None, lambda: mem.check_drift(records), fresh=fresh)'),
+    ("the dashboard shows the kept drift count", "mem_web.py",
+     "            found, at, again = drift_findings(anchored)",
+     "            found, at, again = drift_findings(anchored, fresh=True)"),
+    ("the list shows the kept drift count", "mem_web.py",
+     'and (r["meta"].get("files") or "").strip()])\n            n_drift, drift_age',
+     'and (r["meta"].get("files") or "").strip()], fresh=True)\n            n_drift, drift_age'),
+    ("the view that lists the drifted memories checks when it is asked", "mem_web.py",
+     'and (x["meta"].get("files") or "").strip()], fresh=True)[0]:',
+     'and (x["meta"].get("files") or "").strip()])[0]:'),
+    ("the dashboard says how old its drift count is", "mem_web.py",
+     '                        + f" · {kept_note(at, again)}",',
+     '                        + "",'),
+    ("the list says how old its drift count is", "mem_web.py",
+     ' title="{h(drift_age)}">',
+     ">"),
+    ("the injection is measured again when the store changes", "mem_web.py",
+     'kept("injection", (store_version(), settings), measure)',
+     'kept("injection", (settings,), measure)'),
+    ("the injection is measured again when the settings change", "mem_web.py",
+     'kept("injection", (store_version(), settings), measure)',
+     'kept("injection", (store_version(),), measure)'),
+    ("the dashboard says how old its injection sizes are", "mem_web.py",
+     '        measured = kept_note(iat, iagain, "measured", "measuring again now")',
+     '        measured = ""'),
+    ("a page says when a figure is being worked out again", "mem_web.py",
+     '    return f"{t(done)} {age}" + (f", {t(doing)}" if again else "")',
+     '    return f"{t(done)} {age}"'),
+    ("the keep setting is described in the page's language", "mem_web.py",
+     '    "Keep slow figures for (seconds)": "Cat se tin minte cifrele lente (secunde)",\n    "Two figures on these pages',
+     '    "Keep slow figures for (seconds)": "Cat se tin minte cifrele lente (secunde)",\n    "Two numbers on these pages'),
+    # ----- the page's own hook runs start no server
+    # The server's environment has no switch of its own: one started by a session is the usual
+    # case, and the hook it runs for its dashboard then brought a server back on the port of one
+    # that was on its way out.
+    ("a hook run asked for by the page starts no web server", "mem_web.py",
+     '    env = dict(os.environ, MEM_WEB_AUTOSTART="0")',
+     "    env = dict(os.environ)"),
+    # ----- the Links page reads the table of alike pairs
+    # Without the sync a vector the embedder has just left is in no pair until the Duplicates page
+    # happens to be opened.
+    ("vectors the embedder left are compared before links are suggested", "mem_web.py",
+     "and the next view goes on.\n    waiting = mem.sim_sync(budget=1.5)[1]",
+     "and the next view goes on.\n    waiting = 0"),
+    ("a retired memory is not suggested for a link", "mem_web.py",
+     "                if active(a) and active(b) and pair_key(a, b) not in exist:",
+     "                if pair_key(a, b) not in exist:"),
+    ("a pair already linked or dismissed is not suggested again", "mem_web.py",
+     "                if active(a) and active(b) and pair_key(a, b) not in exist:",
+     "                if active(a) and active(b):"),
+    ("the pairs most alike are suggested first", "mem_web.py",
+     "ORDER BY s DESC, a, b",
+     "ORDER BY s, a, b"),
+    ("no more links are suggested than were asked for", "mem_web.py",
+     "                    if len(pairs) >= limit:\n                        break",
+     "                    if False:\n                        break"),
+    ("the suggestion threshold is never below the floor of the table", "mem_web.py",
+     '    return max(mem.SIM_FLOOR, min(mem._float_env("MEM_SUGGEST_THRESHOLD", "0.62"), 0.95))',
+     '    return min(mem._float_env("MEM_SUGGEST_THRESHOLD", "0.62"), 0.95)'),
+    ("the Links page shows the threshold in effect", "mem_web.py",
+     '        cur_th = f"{suggest_threshold():.2f}"',
+     '        cur_th = (os.environ.get("MEM_SUGGEST_THRESHOLD") or "").strip() or "0.62"'),
+    ("the Links page takes no threshold below the floor of the table", "mem_web.py",
+     'min="{mem.SIM_FLOOR:.2f}" max="0.95"',
+     'min="0.5" max="0.95"'),
+    ("a threshold posted below the floor of the table is saved as the floor", "mem_web.py",
+     '                    v = max(mem.SIM_FLOOR, min(0.95, float(form.get("value", [""])[0])))',
+     '                    v = max(0.5, min(0.95, float(form.get("value", [""])[0])))'),
+    ("the Links page says how many memories are still to be compared", "mem_web.py",
+     "        if waiting:\n            # The pairs shown are the ones compared so far",
+     "        if False:\n            # The pairs shown are the ones compared so far"),
 ]
 
 
@@ -3872,6 +5434,7 @@ def main():
         test_drift(mem, store)
         test_store_repo(mem, store)
         test_symbol_gone(mem, store)
+        test_drift_own_files(mem, store)
         test_access_log(mem, store)
         test_injection_parts(mem, store)
         test_prompt_recall(mem, store)
@@ -3882,11 +5445,18 @@ def main():
         test_measurement(mem, store)
         test_hygiene(mem, store)
         test_duplicates(mem, store)
+        test_server_start()
         test_duplicates_page(mem, store)
+        test_kept_figures()
+        test_links_page()
         test_summary_note(mem, store)
         test_url_state(mem, store)
         test_web_server_pid(mem, store)
+        test_port_lookup()
         test_who_is_asking(mem, store)
+        test_session_index()
+        test_session_rebuild()
+        test_session_listing()
         test_status_revision(mem)   # late, not beside the invariant: its statuses stay in the store
         test_line_editors(mem)   # last: no other test sees what it leaves in the store
     finally:

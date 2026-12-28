@@ -2452,9 +2452,16 @@ def check_drift(records=None, since_commits=None):
         wanted = sorted({p for _, _, _, paths in group for p, where in paths if where == "project"})
         commits = _churn_index(proj, min(dates), wanted) if dates and wanted else {}
         basenames = None                       # built only if some anchored path has gone missing
+        own = []                               # the project's own files: asked of git once, if at all
+
+        def own_files():
+            if not own:
+                own.append(_project_files(proj))
+            return own[0]
 
         # Symbols the memories in this project claim exist. Resolved once for the whole group: one
-        # filesystem walk, then a git check only for the ones that turn out to be absent.
+        # pass over the project's own code, then a git check only for the ones that turn out to be
+        # absent.
         #
         # This is the precise half of drift. Churn says "mem.py had 30 commits", which is true and
         # nearly useless -- the file is 2500 lines and the memory was about one function. A symbol
@@ -2465,7 +2472,12 @@ def check_drift(records=None, since_commits=None):
             for _, r, _, _ in group:
                 for s in _symbol_refs(r):
                     claimed.setdefault(s, []).append(r["id"])
-            missing_syms = set(claimed) - _symbols_present(proj, set(claimed))
+            # No symbol claimed: nothing to read, and no list to ask git for. And where git has no
+            # list it has no history either, so nothing could tell "was here and is gone" from "was
+            # never here": there is no verdict to reach there, and no reason to read the folder.
+            listed = own_files() if claimed else None
+            missing_syms = (set(claimed) - _symbols_present(proj, set(claimed), listed)
+                            if listed is not None else ())
             for s in sorted(missing_syms):
                 ever, sha = _symbol_ever_existed(proj, s)
                 if ever:
@@ -2478,7 +2490,7 @@ def check_drift(records=None, since_commits=None):
                     continue               # present, in another project: its history is not ours
                 if where == "absent":
                     if basenames is None:
-                        basenames = _basename_index(proj)
+                        basenames = _basename_index(proj, own_files())
                     alts = basenames.get(os.path.basename(rel), [])
                     # "moved" is a claim about ONE file. With several candidates, the first one the
                     # walk happened to meet is a guess, and a guess printed as "now at ..." sends
@@ -2536,29 +2548,60 @@ def _symbol_refs(rec):
     return set(_SYMBOL_REF.findall(blob))
 
 
-def _symbols_present(proj, wanted):
-    """Which of `wanted` appear anywhere in the project's source. One walk, early exit."""
+def _project_files(proj):
+    """The project's own files, as paths relative to its folder -- or None where git has no list.
+
+    What git tracks there plus what is new and not ignored: the files somebody working on the
+    project would call the project. Whatever else sits under the folder is something else, and
+    reading it was both slow and wrong. Slow: one project of about a hundred source files held 49
+    other checkouts (worktrees, packages fetched by builds) and four build folders, 121,000 files
+    in all, and they were walked and read on every check -- 6.5 of the 10 seconds it took on a
+    store of 939 anchored memories. Wrong: a file deleted from the project was reported as
+    "moved: now at .claude/worktrees/<name>/...", and a function removed from it was still found
+    in a stale copy, so the memory about it was never offered for a re-read.
+
+    A checkout nested in the project comes out of git as one entry, the folder with a trailing
+    slash, and is left out: what is inside it is not the project's. A path listed more than once (a
+    file in the middle of a merge has an entry per side) is given once."""
+    try:
+        r = subprocess.run(["git", "-C", proj, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                           capture_output=True, creationflags=_NO_WINDOW)
+    except OSError:
+        return None                        # no git on this machine
+    if r.returncode != 0:
+        return None                        # not a git repository
+    listed = [p for p in os.fsdecode(r.stdout).split("\0") if p and not p.endswith("/")]
+    return list(dict.fromkeys(listed))
+
+
+def _symbols_present(proj, wanted, files):
+    """Which of `wanted` appear anywhere in the project's source. One pass, early exit.
+
+    `files` is the project's own list (_project_files): what is read is the project's code, not
+    every copy of it that sits under the same folder."""
     present = set()
     if not wanted:
         return present
-    for dirpath, dirnames, filenames in os.walk(proj):
-        dirnames[:] = [d for d in dirnames if d not in _WALK_SKIP]
-        if os.path.abspath(dirpath).startswith(os.path.abspath(STORE)):
+    store = os.path.abspath(STORE)
+    for rel in files:
+        if os.path.splitext(rel)[1] not in _CODE_EXT:
+            continue
+        if any(part in _WALK_SKIP for part in rel.split("/")[:-1]):
+            continue
+        path = os.path.join(proj, rel)
+        if os.path.abspath(path).startswith(store):
             # Defensive, and currently unreachable: the store holds only markdown, which the
             # extension filter already drops. Kept for the day it holds a snippet of code -- but
             # said plainly rather than left looking load-bearing, because no test can reach it.
             continue
-        for name in filenames:
-            if os.path.splitext(name)[1] not in _CODE_EXT:
-                continue
-            try:
-                with open(os.path.join(dirpath, name), encoding="utf-8", errors="ignore") as f:
-                    text = f.read()
-            except OSError:
-                continue
-            for sym in wanted - present:
-                if sym in text:
-                    present.add(sym)
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+        except OSError:
+            continue                       # listed by git and gone from the folder
+        for sym in wanted - present:
+            if sym in text:
+                present.add(sym)
         if wanted <= present:
             break
     return present
@@ -2629,14 +2672,28 @@ def _churn_index(proj, since, paths=()):
     return out
 
 
-def _basename_index(proj):
-    """{basename: [every relative path with that name]} — one walk, so N missing anchors cost one
-    traversal. Every path, not the first: see the 'moved' verdict in check_drift."""
+def _basename_index(proj, files=None):
+    """{basename: [every relative path with that name]} — one pass, so N missing anchors cost one
+    traversal. Every path, not the first: see the 'moved' verdict in check_drift.
+
+    Over `files`, the project's own list (_project_files), where git has one: a copy of the file in
+    a checkout nested in the project is not where the project's file moved to. Without a list,
+    everything under the folder is walked."""
     found = {}
-    for dirpath, dirnames, filenames in os.walk(proj):
-        dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", "__pycache__")]
-        for name in filenames:
-            found.setdefault(name, []).append(os.path.relpath(os.path.join(dirpath, name), proj))
+    skip = (".git", "node_modules", "__pycache__")
+    if files is None:
+        for dirpath, dirnames, filenames in os.walk(proj):
+            dirnames[:] = [d for d in dirnames if d not in skip]
+            for name in filenames:
+                found.setdefault(name, []).append(os.path.relpath(os.path.join(dirpath, name), proj))
+        return found
+    for rel in files:
+        parts = rel.split("/")
+        if any(part in skip for part in parts[:-1]):
+            continue
+        full = os.path.join(proj, rel)
+        if os.path.lexists(full) and not os.path.isdir(full):   # git lists what was deleted and not yet committed
+            found.setdefault(parts[-1], []).append(os.path.normpath(rel))
     return found
 
 
@@ -3518,24 +3575,52 @@ def cmd_sessions(a):
     """Search PAST CONVERSATIONS (raw transcripts, zero LLM cost) — distinct from `search`, which
     searches the distilled memory store. Backed by sessions.py (a derived FTS5 index)."""
     import sessions
+    if a.prune and not a.reindex:
+        sys.exit("--prune goes with --reindex: it forgets the sessions whose transcript is gone from disk")
+    if a.limit < 0:
+        sys.exit("--limit takes a positive number, or 0 for all")
     if a.reindex:
-        res = sessions.build_index(DATA, rebuild=True)
+        res = sessions.rebuild_index(DATA, prune=a.prune)
         if res is None:
-            sys.exit("FTS5 unavailable — cannot index sessions")
-        print(f"indexed {res[1]} messages across {res[0]} session(s)")
+            sys.exit("the session index cannot be rebuilt now: this Python's sqlite has no FTS5, or another "
+                     "process is using the index. Nothing was changed.")
+        if res["set_aside"]:
+            print(f"the old index could not be read: it was set aside as {res['set_aside']}")
+        print(f"indexed {res['read_messages']} messages across {res['read_sessions']} session(s)")
+        if res["kept_sessions"]:
+            print(f"kept {res['kept_messages']} messages across {res['kept_sessions']} session(s) whose "
+                  "transcript is gone from disk"
+                  + (f", {res['masked']} of them masked by the rules of today" if res["masked"] else "")
+                  + " (--reindex --prune forgets them)")
+        if res["forgotten_sessions"]:
+            print(f"forgot {res['forgotten_messages']} messages across {res['forgotten_sessions']} session(s) "
+                  "whose transcript is gone from disk")
+        if not res["compacted"]:
+            print("the file could not be rebuilt: what the old index held may still be in its freed pages. "
+                  "Run --reindex again.")
         return
     if a.list:
-        rows = sessions.list_sessions(DATA, project=a.project, limit=a.limit)
+        rows = sessions.list_sessions(DATA, project=a.project, limit=0)
         if rows is None:
             sys.exit("FTS5 unavailable — cannot list sessions")
         if not rows:
-            print("(no captured sessions yet)")
+            print(f"(no sessions in project {a.project})" if a.project else "(no captured sessions yet)")
             return
-        for s in rows:
-            print(f"{s['start'][:10]}  {(s['project'] or '?'):22.22}  {s['nmsg']:>4} msg  [{s['session_id'][:8]}]")
+        shown = rows[:a.limit] if a.limit else rows
+        for s in shown:
+            # The order is by last activity, so a row shows both ends of its session: one begun in
+            # June and still going is listed first, and its first day alone reads as the wrong date.
+            began, ended = s["start"][:10], s["end"][:10]
+            when = f"{began} → {ended}" if began and ended != began else f"{ended or began:23}"
+            print(f"{when}  {(s['project'] or '?'):22.22}  {s['nmsg']:>4} msg  [{s['session_id'][:8]}]")
             if s["first"]:
                 print(f"    {s['first']}")
-        print(f"\n{len(rows)} session(s)")
+        if len(shown) < len(rows):
+            # "20 session(s)" under a listing cut at 20 read as if 20 were all there was.
+            print(f"\n{len(shown)} of {len(rows)} session(s), most recent first — "
+                  "`--limit N` for more, `--limit 0` for all")
+        else:
+            print(f"\n{len(rows)} session(s)")
         return
     if not a.query:
         sys.exit("pass a query to search, or --list / --reindex")
@@ -4081,9 +4166,15 @@ def main():
                          help="full-text search your PAST CONVERSATIONS (raw transcripts; zero LLM cost)")
     pss.add_argument("query", nargs="?", help="text to find in past conversation messages")
     pss.add_argument("--project", help="limit to sessions whose working-dir folder has this name")
-    pss.add_argument("--limit", type=int, default=20)
+    pss.add_argument("--limit", type=int, default=20,
+                     help="how many sessions or messages to show (default 20; 0 = all, which for a "
+                          "search is the 500 matches it reads at most)")
     pss.add_argument("--list", action="store_true", help="list recent sessions instead of searching")
-    pss.add_argument("--reindex", action="store_true", help="rebuild the session index from scratch")
+    pss.add_argument("--reindex", action="store_true",
+                     help="rebuild the session index: every transcript is read again, and the sessions "
+                          "whose transcript is gone from disk are kept as the index holds them")
+    pss.add_argument("--prune", action="store_true",
+                     help="with --reindex: forget the sessions whose transcript is gone from disk")
     pss.set_defaults(func=cmd_sessions)
 
     px = sub.add_parser("reindex", help="rebuild the derived FTS5 index (+ embeddings if Ollama is up)")

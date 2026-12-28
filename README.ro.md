@@ -120,7 +120,7 @@ UI-ul apare la `http://127.0.0.1:8841/`.
   (optionala, prin Ollama) trece printr-o coada de review umana — modelele mici sunt zgomotoase
   si supra-increzatoare (masurat).
 - **Coexista cu CLAUDE.md** — nu atinge fisierele tale, namespace propriu.
-- **Redactare de secrete pe orice cale de scriere**: 12 formate mascate oriunde apar (chei si
+- **Redactare de secrete pe orice cale de scriere**: 13 formate mascate oriunde apar (chei si
   token-uri de furnizori, chei AWS, JWT-uri, chei private, hash-uri de parole) si 15 reguli pe
   cuvant-cheie care se uita la valoare inainte s-o mascheze, asa ca „parola e obligatorie" ramane
   cum a fost scrisa; `mem.py audit` raporteaza ce e deja in store. Limita cunoscuta: o parola doar
@@ -169,8 +169,9 @@ UI-ul apare la `http://127.0.0.1:8841/`.
   care sunt pe cale sa-l editez.
 - **Relatii intre memorii**: `mem.py link` (related-to, bidirectional in UI) si `mem.py block` +
   `mem.py ready` pentru todo-uri (ce poti ataca acum, fara blocaj deschis). Legate deliberat, nu automat.
-  Pagina **Legaturi** arata **sugestii semantice** (cele mai apropiate perechi nelegate, confirmate
-  sau respinse de tine) deasupra unui graf force-directed (SVG, fara dependinte) + lista.
+  Pagina **Legaturi** arata **sugestii semantice** (cele mai apropiate perechi nelegate din tot
+  store-ul, confirmate sau respinse de tine) deasupra unui graf force-directed (SVG, fara
+  dependinte) + lista.
 - **Cautare hibrida (optionala).** Implicit keyword-first (FTS5 + nudge pe recenta), zero dependinte.
   Cu Ollama + un embedder (`bge-m3`, multilingv), cautarea fuzioneaza scorul keyword cu similaritate
   cosinus pe vectori locali — „auth token expiry" gaseste „JWT TTL", si scoate la suprafata potriviri
@@ -192,7 +193,9 @@ UI-ul apare la `http://127.0.0.1:8841/`.
   lucru se marcheaza `distinct-from` si nu mai sunt propuse impreuna.
 - **Web UI** = dashboard (status sistem) + Memorii (lista filtrabila) + Proiecte (sumar per proiect)
   + Legaturi (graf) + Dubluri + Note de lucru + Setari, navigare consistenta + breadcrumb pe toate
-  paginile.
+  paginile. Cele doua cifre care costa secunde (cate memorii au ramas in urma codului si marimea
+  injectarii de la start) se calculeaza o data, se tin minte si se arata cu varsta lor
+  (`MEM_WEB_KEEP`, 60 de secunde); vederea care listeaza memoriile cu drift verifica mereu pe loc.
 
 ## Licenta
 

@@ -280,6 +280,10 @@ RO = {
     "no memory is anchored to files yet": "nicio memorie nu e ancorata la fisiere inca",
     "all files present and quiet": "toate fisierele exista si sunt linistite",
     "worth re-reading": "de recitit",
+    # the age of a figure that is kept between views (kept_note)
+    "checked": "verificat", "checking again now": "se verifica din nou acum",
+    "measured": "masurat", "measuring again now": "se masoara din nou acum",
+    "just now": "chiar acum", "{n} min ago": "acum {n} min", "{n} h ago": "acum {n} h",
     "candidates to review": "candidati de revizuit",
     "Claude Code hooks": "Hooks Claude Code", "registered in settings.json": "inregistrate in settings.json",
     "NOT in settings.json": "NU in settings.json", "SessionStart injection": "Injectare SessionStart",
@@ -347,6 +351,7 @@ RO = {
     "Threshold": "Prag", "Apply": "Aplica",
     "higher = fewer, stronger matches": "mai mare = mai putine, mai puternice",
     "No matches at this threshold — lower it to see more.": "Nicio potrivire la acest prag — coboara-l ca sa vezi mai multe.",
+    "{n} memories still to compare — reload for the rest": "{n} memorii mai sunt de comparat — reincarca pentru rest",
     "Write something about yourself first.": "Scrie intai ceva despre tine.",
     "A short profile about you — kept in your memory store and injected at the very top of every "
     "session, in every project, so the assistant tailors its help to you.":
@@ -384,6 +389,19 @@ RO = {
         "Cat de asemanatoare trebuie sa fie doua memorii active de acelasi tip ca sa apara ca grup pe pagina "
         "Dubluri si in 'mem.py dups'. Mai sus: doar textele aproape identice. Mai jos: mai multe grupuri de "
         "parcurs, dintre care mai multe se vor dovedi a nu fi dubluri. Implicit 0.80.",
+    "Keep slow figures for (seconds)": "Cat se tin minte cifrele lente (secunde)",
+    "Two figures on these pages take seconds to work out: how many memories the code has moved on "
+    "from (the drift count on the dashboard and above the list) and the size of the SessionStart "
+    "injection. They are worked out once and shown with their age. After this many seconds, or as "
+    "soon as a memory or a setting changes, the next view has them worked out again behind the page, "
+    "and a reload shows the new figure. 0 keeps nothing: every view works them out and waits for "
+    "them. The view that lists the drifted memories always checks on the spot. Default 60.":
+        "Doua cifre din paginile astea costa secunde: cate memorii au ramas in urma codului (cifra de "
+        "drift de pe pagina principala si de deasupra listei) si marimea injectarii de la SessionStart. "
+        "Se calculeaza o data si se arata cu varsta lor. Dupa atatea secunde, sau imediat ce se schimba "
+        "o memorie ori o setare, urmatoarea vizita le recalculeaza in spatele paginii, iar o reincarcare "
+        "arata cifra noua. 0 = nu se tine minte nimic: fiecare vizita le calculeaza si le asteapta. "
+        "Vederea care listeaza memoriile cu drift verifica mereu pe loc. Implicit 60.",
     "dups|groups": "grupuri", "dups|groups to review": "grupuri de vazut", "dups|extra copies": "copii in plus",
     "dups|identical or nearly identical text": "cu text identic sau aproape", "dups|settled": "rezolvate",
     "dups|threshold, same type · Settings": "prag, acelasi tip · Setari", "dups|marked": "marcat",
@@ -633,36 +651,122 @@ def embed_count():
         return 0
 
 
-_DRIFT_CACHE = {"key": None, "at": 0.0, "val": None}
+# ----- figures that take seconds to work out -----
+#
+# Two numbers on these pages cost seconds each: how many memories the code has moved on from (a
+# check of every anchored project) and how large the SessionStart injection is (the hook, run once
+# per part). Worked out on every view, they made the dashboard and the list wait ten seconds on a
+# store of 3,700 memories. They are worked out once, kept, and shown with their age; a view that
+# finds one old has it worked out again behind the page.
+
+_KEPT = {}                        # name -> what is kept for that figure, and whether it is being redone
+_KEPT_WORK = {}                   # name -> the lock held while that figure is being worked out
+_KEPT_GUARD = threading.Lock()    # held to read or change the two above, never while working
 
 
-def drift_findings(records):
-    """`mem.check_drift`, memoised for a few seconds — WEB ONLY; the CLI stays exact.
+def keep_seconds():
+    """How long a kept figure is shown before a view has it worked out again (MEM_WEB_KEEP, 60).
+    0 keeps nothing: every view works its figures out, and waits for them."""
+    return max(0.0, mem._float_env("MEM_WEB_KEEP", "60"))
 
-    Drift depends on the working tree, so it is deliberately not persisted. But it is asked for
-    three times on a page load (the health row, the pill count, the filtered list) and it costs one
-    git call per project, and a dashboard that spends a third of a second recomputing the same
-    answer for every visitor is paying that tax constantly. A few seconds of staleness cannot
-    mislead anyone here: the output is a suggestion to RE-READ a memory, never an edit, and nobody
-    commits ten times and reloads inside the window expecting the number to have moved.
 
-    The key includes each record's id and last-touched stamp, so editing or re-anchoring a memory
-    invalidates the cache immediately — which is exactly the interaction where a stale answer would
-    be noticed and would look like the fix had not worked.
-    """
+def kept(name, key, work, fresh=False):
+    """A figure that takes seconds to work out, kept between page views.
+
+    Returns (the figure, when it was worked out, whether it is being worked out again right now).
+
+    The first view after the server starts waits for the figure: there is nothing to show in its
+    place. After that a view is given what is kept, at once. If that is older than MEM_WEB_KEEP
+    seconds, or was worked out for another `key` -- the caller's account of what the figure depends
+    on: a memory was added, edited, re-anchored -- the view is still given it at once, and the work
+    is started behind the page, one run at a time, for the next view to find.
+
+    `fresh` is for the view that exists to show the figure in full and must not show an old one: it
+    is worked out now and the caller waits. If another caller's run for the same `key` began after
+    this one asked, that run is what it is given: it saw everything this caller would have.
+
+    The time kept is when the work ENDED. Taken before the work, a figure that took longer to work
+    out than it was kept for was old the moment it existed and was worked out again on every view,
+    which is what became of the five-second memo this replaces once the check took ten seconds."""
+    asked = time.time()
+    keep = keep_seconds()
+    with _KEPT_GUARD:
+        e = _KEPT.setdefault(name, {"have": False, "key": None, "val": None, "at": 0.0, "began": 0.0,
+                                    "busy": False, "thread": None})
+        lock = _KEPT_WORK.setdefault(name, threading.Lock())
+        if e["have"] and keep and not fresh:
+            if e["key"] == key and 0 <= asked - e["at"] < keep:
+                return e["val"], e["at"], e["busy"]
+            if not e["busy"]:
+                e["busy"] = True
+                e["thread"] = threading.Thread(target=_kept_behind, args=(name, key, work), daemon=True)
+                e["thread"].start()
+            return e["val"], e["at"], True
+    with lock:
+        with _KEPT_GUARD:
+            # While this caller waited for the lock, another may have done the work. A caller that
+            # must have a new figure takes it only from a run that began after it asked and was for
+            # the same key: a run that stood in line behind another was asked for earlier, and may
+            # answer for the memories the store held before one of them changed.
+            must_be_new = fresh or not keep
+            if e["have"] and ((e["began"] >= asked and e["key"] == key) or not must_be_new):
+                return e["val"], e["at"], e["busy"]
+        return _kept_work(name, key, work)
+
+
+def _kept_work(name, key, work):
+    """Work a figure out and keep it. The caller holds the figure's lock."""
+    began = time.time()
+    val = work()                      # an error goes to the caller, and what was kept before stays
+    with _KEPT_GUARD:
+        e = _KEPT[name]
+        e.update(have=True, key=key, val=val, at=time.time(), began=began)
+        return val, e["at"], e["busy"]
+
+
+def _kept_behind(name, key, work):
+    """The run a view starts behind its page."""
+    try:
+        with _KEPT_WORK[name]:
+            with _KEPT_GUARD:
+                e = _KEPT[name]       # a view that had to wait may have just done this very work
+                done = e["key"] == key and 0 <= time.time() - e["at"] < keep_seconds()
+            if not done:
+                _kept_work(name, key, work)
+    except Exception:
+        pass                          # what is kept stays, with its age; the next view asks again
+    finally:
+        with _KEPT_GUARD:
+            _KEPT[name]["busy"] = False
+
+
+def kept_note(at, again, done="checked", doing="checking again now"):
+    """What a page says beside a kept figure: how long ago it was worked out, and that it is being
+    worked out again when it is -- the reader then knows a reload will show another number."""
+    s = max(0, int(time.time() - at))
+    if s < 60:
+        age = t("just now")
+    elif s < 3600:
+        age = t("{n} min ago").format(n=s // 60)
+    else:
+        age = t("{n} h ago").format(n=s // 3600)
+    return f"{t(done)} {age}" + (f", {t(doing)}" if again else "")
+
+
+def drift_findings(records, fresh=False):
+    """`mem.check_drift` for the pages, as kept() gives it: (findings, when checked, whether a new
+    check is running). WEB ONLY; the CLI stays exact.
+
+    Drift depends on the working tree, so it is not persisted -- but it costs a pass over every
+    anchored project, and a count on a dashboard is not worth seconds on every view. The count is
+    a suggestion to RE-READ some memories, never an edit; a minute of age cannot mislead anyone, and
+    the page says how old it is. The view that lists the memories themselves asks with `fresh`.
+
+    The key holds each record's id, last-touched stamp and anchors, so editing or re-anchoring a
+    memory has the count checked again by the next view, without waiting for it to grow old."""
     key = tuple(sorted((r["id"], r["meta"].get("updated") or r["meta"].get("created") or "",
                         r["meta"].get("files") or "") for r in records))
-    now = time.time()
-    try:
-        ttl = float(os.environ.get("MEM_WEB_DRIFT_TTL", "5"))
-    except (TypeError, ValueError):
-        ttl = 5.0
-    c = _DRIFT_CACHE
-    if c["key"] == key and (now - c["at"]) < ttl:
-        return c["val"]
-    val = mem.check_drift(records)
-    c.update(key=key, at=now, val=val)
-    return val
+    return kept("drift", key, lambda: mem.check_drift(records), fresh=fresh)
 
 
 def health_checks():
@@ -724,11 +828,13 @@ def health_checks():
         if not anchored:
             out.append([t("Code drift"), None, t("no memory is anchored to files yet")])
         else:
-            nd = len(drift_findings(anchored))
+            found, at, again = drift_findings(anchored)
+            nd = len(found)
             out.append([t("Code drift"), nd == 0,
                         f"{len(anchored)} {t('anchored')} · "
                         + (t("all files present and quiet") if nd == 0
-                           else f"{nd} {t('worth re-reading')}"),
+                           else f"{nd} {t('worth re-reading')}")
+                        + f" · {kept_note(at, again)}",
                         None if nd == 0 else "/memories?drift=1"])
     except Exception:
         pass
@@ -757,8 +863,9 @@ def health_checks():
             hdet = t("no evidence yet (no captures in staging)")
     out.append([t("Claude Code hooks"), hooks, hdet])
     # the injection must fit its own budget (below the harness persist/truncation threshold)
-    parts, ibud, ncrit = injection_stats()
+    parts, ibud, ncrit, iat, iagain = injection_stats()
     if parts:
+        measured = kept_note(iat, iagain, "measured", "measuring again now")
         # Links to what is actually being injected. A red light with no way to see what is in it,
         # or where the budget is set, is a complaint rather than a diagnostic.
         if len(parts) == 1:
@@ -767,7 +874,8 @@ def health_checks():
             out.append([t("SessionStart injection"), isz <= ibud,
                         f"{round(isz / 1024, 1)} KB / {t('budget')} {round(ibud / 1024, 1)} KB · "
                         f"{ncrit} {t('critical rules')} · "
-                        + t("one hook for everything — re-run hooks/install.py to give each section its own limit"),
+                        + t("one hook for everything — re-run hooks/install.py to give each section its own limit")
+                        + f" · {measured}",
                         "/inject"])
         else:
             cap = _hook_consts()[1]
@@ -776,7 +884,8 @@ def health_checks():
             out.append([t("SessionStart injection"), ok,
                         f"{det} KB ({t('limit')} {round(cap / 1024, 1)} KB {t('per hook')}) · "
                         f"{ncrit} {t('critical rules')}"
-                        + (f" · {t('a part was cut to fit')}" if any(cut for _, _, cut in parts) else ""),
+                        + (f" · {t('a part was cut to fit')}" if any(cut for _, _, cut in parts) else "")
+                        + f" · {measured}",
                         "/inject"])
     # git store: real dirty state (dirty is informative, not an error — auto-checkpoint at session end)
     if os.path.isdir(os.path.join(mem.DATA, ".git")):
@@ -826,10 +935,14 @@ def run_injection(cwd, source):
     payload = json.dumps({"cwd": cwd, "hook_event_name": "SessionStart", "source": source})
     names = _hook_consts()[0] if hook_layout() == "split" else (None,)
     out = []
+    # The page asks what the hook would print. Starting the web server is the hook's other job, for
+    # a session that is starting: done for the server's own page, it brought a server back on the
+    # port of one that was on its way out.
+    env = dict(os.environ, MEM_WEB_AUTOSTART="0")
     for name in names:
         # sys.executable (not "python3") -> works on Windows too
         r = subprocess.run([sys.executable, hook] + (["--part", name] if name else []),
-                           input=payload, capture_output=True, text=True,
+                           input=payload, capture_output=True, text=True, env=env,
                            timeout=30, creationflags=_NO_WINDOW)
         if r.returncode != 0:
             raise RuntimeError(f"hook exit {r.returncode}: {r.stderr.strip()}")
@@ -838,20 +951,30 @@ def run_injection(cwd, source):
 
 
 def injection_stats():
-    """([(part, bytes, was_cut)], budget, critical-rule count) for the real injection.
-    Root mode is the maximal case, so that is what gets measured. ([], ...) when it cannot run."""
+    """([(part, bytes, was_cut)], budget, critical-rule count, when measured, whether it is being
+    measured again) for the real injection. Root mode is the maximal case, so that is what gets
+    measured. ([], ...) when it cannot run.
+
+    The sizes come from running the hook, one process per part, so they are kept (see kept) and
+    measured again when they grow old or when what the hook reads has changed: the store, or the
+    settings file."""
     bud = _int_env("MEM_INJECT_BUDGET", "8000")
     if not os.path.isfile(os.path.join(HERE, "hooks", "session_start.py")):
-        return ([], bud, 0)
+        return ([], bud, 0, 0.0, False)
     mark = _hook_consts()[2]
+
+    def measure():
+        return [(name, len(text.encode("utf-8")), mark in text)
+                for name, text in run_injection(os.path.dirname(HERE), "health")]
+
     try:
-        parts = [(name, len(text.encode("utf-8")), mark in text)
-                 for name, text in run_injection(os.path.dirname(HERE), "health")]
+        settings = os.path.getmtime(mem.LOCAL_ENV) if os.path.isfile(mem.LOCAL_ENV) else 0
+        parts, at, again = kept("injection", (store_version(), settings), measure)
     except Exception:
-        return ([], bud, 0)
+        return ([], bud, 0, 0.0, False)
     ncrit = sum(1 for rec in mem.all_records()
                 if rec["meta"].get("priority") == "critical" and rec["meta"].get("status", "active") == "active")
-    return (parts, bud, ncrit)
+    return (parts, bud, ncrit, at, again)
 
 
 def _ollama_up():
@@ -1017,38 +1140,51 @@ def all_links():
     return edges
 
 
-def suggested_links(limit=12, threshold=0.62):
-    """Closest UNLINKED active pairs (semantic), excluding existing edges + dismissed. [] if no vectors."""
-    env = os.environ.get("MEM_SUGGEST_THRESHOLD")
-    if env not in (None, ""):
-        threshold = float(env)
-    emb = mem.load_embeddings()
-    if len(emb) < 2:
-        return []
+def suggest_threshold():
+    """How alike two memories must be to be suggested as a link (MEM_SUGGEST_THRESHOLD, 0.62).
+    Never below mem.SIM_FLOOR: the table the pairs are read from keeps nothing less alike."""
+    return max(mem.SIM_FLOOR, min(mem._float_env("MEM_SUGGEST_THRESHOLD", "0.62"), 0.95))
+
+
+def suggested_links(limit=12, threshold=None):
+    """(the closest UNLINKED active pairs, how many vectors still wait to be compared).
+
+    Semantic; a pair already linked or dismissed is not offered again. The pairs are read from the
+    table mem.sim_sync keeps -- the one the Duplicates page reads -- which holds every pair of
+    vectors at least SIM_FLOOR alike. This page used to compare the vectors itself on every view:
+    half a minute on 3,700 memories, and it stopped at the first 1,500 of them, so no memory written
+    after that was ever suggested for a link."""
+    import sqlite3
+    th = suggest_threshold() if threshold is None else max(mem.SIM_FLOOR, float(threshold))
+    # Vectors the embedder has left since the table was last brought in step are compared first,
+    # for a second and a half at most; what is left is said on the page, and the next view goes on.
+    waiting = mem.sim_sync(budget=1.5)[1]
+    p = mem.embed_path()
+    if not os.path.exists(p):
+        return [], 0
     by_id = records_by_id()
-    emb = {i: v for i, v in emb.items() if i in by_id and by_id[i]["meta"].get("status", "active") == "active"}
     exist = dismissed_pairs()
     for r in by_id.values():
         for to in rec_ids(r, "related-to") + rec_ids(r, "blocked-by"):
             exist.add(pair_key(r["id"], to))
-    # pre-normalize once -> cosine becomes a plain dot product (avoids re-computing norms per pair)
-    import math
-    norm = {}
-    for i, v in emb.items():
-        n = math.sqrt(sum(x * x for x in v)) or 1.0
-        norm[i] = [x / n for x in v]
-    ids = list(norm.keys())[:1500]   # safety cap on the O(n^2) scan
+
+    def active(i):
+        return i in by_id and by_id[i]["meta"].get("status", "active") == "active"
+
     pairs = []
-    for i in range(len(ids)):
-        vi = norm[ids[i]]
-        for j in range(i + 1, len(ids)):
-            if pair_key(ids[i], ids[j]) in exist:
-                continue
-            s = sum(a * b for a, b in zip(vi, norm[ids[j]]))
-            if s >= threshold:
-                pairs.append({"a": ids[i], "b": ids[j], "sim": s})
-    pairs.sort(key=lambda x: -x["sim"])
-    return pairs[:limit]
+    try:
+        con = sqlite3.connect(p, timeout=5)
+        try:
+            for a, b, s in con.execute("SELECT a, b, s FROM sim WHERE s >= ? ORDER BY s DESC, a, b", (th,)):
+                if active(a) and active(b) and pair_key(a, b) not in exist:
+                    pairs.append({"a": a, "b": b, "sim": s})
+                    if len(pairs) >= limit:
+                        break
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass                          # no table yet: nothing to suggest, and the page still opens
+    return pairs, waiting
 
 
 def projects_overview():
@@ -1925,12 +2061,21 @@ SETTINGS = [
     _S("MEM_SUGGEST_THRESHOLD", "web", "float", "0.62", "Link suggestion threshold",
        "Minimum semantic similarity for a pair to appear under 'suggested links' on the Links page. Raise "
        "it for fewer, tighter suggestions; lower it for more candidates (and more noise). Same control as "
-       "the slider on the Links page. Default 0.62.", min=0.5, max=0.95, step=0.01),
+       "the slider on the Links page. Default 0.62; pairs less alike than 0.60 are not kept, so that is "
+       "as low as it goes.", min=0.6, max=0.95, step=0.01),
     _S("MEM_DUPS_THRESHOLD", "web", "float", "0.80", "Duplicates threshold",
        "How alike two active memories of the same type must be to be offered as a group on the Duplicates "
        "page and by 'mem.py dups'. Raise it to be shown only near-identical texts; lower it for more groups "
        "to look through, more of which will turn out not to be duplicates. Default 0.80.",
        min=0.6, max=0.99, step=0.01),
+    _S("MEM_WEB_KEEP", "web", "int", "60", "Keep slow figures for (seconds)",
+       "Two figures on these pages take seconds to work out: how many memories the code has moved on "
+       "from (the drift count on the dashboard and above the list) and the size of the SessionStart "
+       "injection. They are worked out once and shown with their age. After this many seconds, or as "
+       "soon as a memory or a setting changes, the next view has them worked out again behind the page, "
+       "and a reload shows the new figure. 0 keeps nothing: every view works them out and waits for "
+       "them. The view that lists the drifted memories always checks on the spot. Default 60.",
+       min=0, max=3600, advanced=True),
     _S("MEM_WEB_PORT", "web", "int", "8841", "Web UI port",
        "TCP port this web dashboard listens on. Change it only if 8841 clashes with another service; "
        "you'll need to restart the server and reopen it on the new port. Default 8841.",
@@ -2494,7 +2639,7 @@ def _sg_end_html(r):
 
 def page_links(qs=None):
     edges = all_links()
-    suggestions = suggested_links()
+    suggestions, waiting = suggested_links()
     by_id = records_by_id()
     # graph nodes/edges
     nodemap = {}
@@ -2549,9 +2694,15 @@ def page_links(qs=None):
                             f'<div class="sg-group-head">{h(glabel)} <span class="sg-gcount">{len(items)}</span></div>'
                             f'<ul class="sg-items">{rows}</ul></li>')
         smallnote = "semantic — tu confirmi" if lang() == "ro" else "semantic — you confirm"
-        cur_th = (os.environ.get("MEM_SUGGEST_THRESHOLD") or "").strip() or "0.62"
+        if waiting:
+            # The pairs shown are the ones compared so far; saying so is what keeps a short list
+            # from reading as "nothing else is alike".
+            smallnote += " · " + t("{n} memories still to compare — reload for the rest").format(n=waiting)
+        # The threshold in effect, not the text of the setting: one saved below the floor of the
+        # table reads from the floor, and the box says so.
+        cur_th = f"{suggest_threshold():.2f}"
         ctl = (f'<div class="sg-th">'
-               f'<label>{t("Threshold")} <input type="number" id="sg-th-input" min="0.5" max="0.95" step="0.01" '
+               f'<label>{t("Threshold")} <input type="number" id="sg-th-input" min="{mem.SIM_FLOOR:.2f}" max="0.95" step="0.01" '
                f'value="{h(cur_th)}"></label>'
                f'<button type="button" class="btn btn-primary" id="sg-th-apply">{t("Apply")}</button>'
                f'<small>{t("higher = fewer, stronger matches")}</small></div>')
@@ -2823,12 +2974,13 @@ def page_memories(qs=None):
     records = mem.all_records()
     drift_ids, drift_why = set(), {}
     if fdrift:
-        # Computed here, not cached: the answer depends on the working tree right now, and a stale
-        # "this memory is fine" is worse than a slow page.
+        # Computed here, not kept: the answer depends on the working tree right now, and a stale
+        # "this memory is fine" is worse than a slow page. (The count on the pill and on the
+        # dashboard is kept; this, the list of the memories themselves, is not.)
         try:
             for r, findings in drift_findings([x for x in records
                                                 if x["meta"].get("status", "active") == "active"
-                                                and (x["meta"].get("files") or "").strip()]):
+                                                and (x["meta"].get("files") or "").strip()], fresh=True)[0]:
                 drift_ids.add(r["id"])
                 drift_why[r["id"]] = "; ".join(f"{rel}: {verdict} ({detail})" for rel, verdict, detail in findings)
         except Exception:
@@ -2959,14 +3111,16 @@ def page_memories(qs=None):
         pills += f'<a class="on warn" href="{h(mkqs({"drift": ""}))}"><span class="n">{t("drift")}</span></a>'
     else:
         try:
-            n_drift = len(drift_findings([r for r in records
-                                           if r["meta"].get("status", "active") == "active"
-                                           and (r["meta"].get("files") or "").strip()]))
+            found, at, again = drift_findings([r for r in records
+                                               if r["meta"].get("status", "active") == "active"
+                                               and (r["meta"].get("files") or "").strip()])
+            n_drift, drift_age = len(found), kept_note(at, again)
         except Exception:
-            n_drift = 0
+            n_drift, drift_age = 0, ""
         if n_drift:
-            pills += (f'<a class="warn" href="{h(mkqs({"drift": "1"}))}"><span class="n">{t("drift")}</span>'
-                      f'<span class="c">{n_drift}</span></a>')
+            # The count is a kept one (its age is in the tooltip); the view it leads to checks now.
+            pills += (f'<a class="warn" href="{h(mkqs({"drift": "1"}))}" title="{h(drift_age)}">'
+                      f'<span class="n">{t("drift")}</span><span class="c">{n_drift}</span></a>')
     parts.append(
         '  <div class="toolbar"><form class="filters" method="get">'
         f'<input type="search" name="q" value="{h(q)}" '
@@ -4292,7 +4446,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # the threshold is read live from os.environ on every suggested_links() call, so this
                 # takes effect on the next page render — no server reload. Also persist it for restarts.
                 try:
-                    v = max(0.5, min(0.95, float(form.get("value", [""])[0])))
+                    # not below the floor of the table the suggestions are read from: a lower
+                    # number would be saved, shown, and would change nothing
+                    v = max(mem.SIM_FLOOR, min(0.95, float(form.get("value", [""])[0])))
                 except ValueError:
                     return self._send_json({"ok": False, "error": "invalid"})
                 os.environ["MEM_SUGGEST_THRESHOLD"] = f"{v:.2f}"

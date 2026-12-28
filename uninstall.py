@@ -223,8 +223,51 @@ def _own_server(pid):
     return True, shown
 
 
+def _netstat_listeners(text, port):
+    """Pids listening on a TCP port, read from what `netstat -anv -p tcp` prints on macOS.
+
+    None when the listing does not read the way it did where this was written (macOS 26: a
+    process:pid column, with eight more after it). None means "not answered", never "nobody
+    listens": the caller then asks lsof, as it always did.
+    """
+    lines = text.splitlines()
+    head = next((line.split() for line in lines if line.startswith("Proto")), None)
+    if (not head or "process:pid" not in head
+            or head[3:8] != ["Local", "Address", "Foreign", "Address", "(state)"]):
+        return None
+    # The heading spells two of its names in two words, so a row holds two fields fewer. The pid
+    # is counted from the end of the row: a process name with a space in it adds fields before it.
+    least, back = len(head) - 2, len(head) - head.index("process:pid")
+    found = []
+    for line in lines:
+        f = line.split()
+        if len(f) < 6 or not f[0].startswith("tcp") or f[5] != "LISTEN":
+            continue                        # a connection to or from the port is not a listener
+        if f[3].rpartition(".")[2] != str(port):
+            continue                        # 127.0.0.1.8841, *.8841, ::1.8841: the port ends it
+        m = re.fullmatch(r".*:(\d+)", f[-back]) if len(f) >= least else None
+        if not m or not int(m.group(1)):
+            return None                     # our port, in a row that cannot be read: not guessed at
+        if int(m.group(1)) not in found:
+            found.append(int(m.group(1)))
+    return found
+
+
 def _listeners(port):
     """Pids listening on a local TCP port, or None when nothing on this machine can tell."""
+    if sys.platform == "darwin":
+        # Asked first, and believed whenever it can be read: netstat reads the kernel's table of
+        # sockets and nothing else. lsof, asked about sockets alone, still has the kernel describe
+        # every file and folder each process holds open, and waits for as long as a network share
+        # takes to answer for one of them. -b does not reach that call.
+        try:
+            r = subprocess.run(["netstat", "-anv", "-p", "tcp"], capture_output=True, text=True,
+                               timeout=20, creationflags=_NO_WINDOW)
+            found = _netstat_listeners(r.stdout, port) if r.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            found = None
+        if found is not None:
+            return found
     found, asked = [], False
     if os.name == "nt":
         probes = (["netstat", "-ano", "-p", "TCP"],)

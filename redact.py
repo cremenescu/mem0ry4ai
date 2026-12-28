@@ -27,6 +27,10 @@ import os
 import re
 
 PATTERNS = [
+    # the token of a local LM Studio server, an id and a secret joined by a colon. Nothing below reads
+    # past a colon and neither half is long enough alone, so it stood as written. It comes first:
+    # given a longer id, API_KEY and BEARER_TOKEN would mask the id and leave the secret after it
+    ("LLM_API_KEY", re.compile(r"\bsk-lm-[A-Za-z0-9]{4,}:[A-Za-z0-9_\-]{16,}")),
     ("API_KEY", re.compile(
         r"(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key)\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{16,}", re.I)),
     ("BEARER_TOKEN", re.compile(r"\bBearer\s+[A-Za-z0-9_\-.=]{20,}")),
@@ -335,7 +339,10 @@ def injection_enabled():
 def scan(text):
     """Labels of secret patterns found in text (report only, nothing modified)."""
     text = text or ""
-    labels = [label for label, rx in PATTERNS if rx.search(text)]
+    labels = []
+    for label, rx in PATTERNS:                  # two patterns may stand under one label
+        if label not in labels and rx.search(text):
+            labels.append(label)
     if _HINT.search(text):
         for label, rx, pick in RULES:
             if label not in labels and next(_spans(text, rx, pick), None):

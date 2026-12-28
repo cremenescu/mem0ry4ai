@@ -33,7 +33,7 @@ agentmemory, the official MCP memory server). Recurring failure modes shaped thi
 | Auto-extraction noise (small LLMs are over-confident: ~1.0 confidence on everything — we measured) | **Trust-gated writes**: the in-context agent writes directly; batch LLM extraction goes through a human review queue |
 | Tools that vandalize CLAUDE.md / fight native memory | Coexists cleanly — own namespace, never touches your files |
 | Nobody remembers "where was I?" on returning to a project | First-class **`todo`** and **`status`** types, pinned in injection and UI |
-| Credentials accumulate in an unencrypted memory file | **Secret redaction on every write path**: 12 formats masked wherever they stand (provider keys and tokens, AWS keys, JWTs, private keys, password hashes) and 15 keyword rules that look at the value before masking it, so "the password is required" stays as written + `mem.py audit` for what is already stored |
+| Credentials accumulate in an unencrypted memory file | **Secret redaction on every write path**: 13 formats masked wherever they stand (provider keys and tokens, AWS keys, JWTs, private keys, password hashes) and 15 keyword rules that look at the value before masking it, so "the password is required" stays as written + `mem.py audit` for what is already stored |
 | As memory grows, the injection grows — and the harness truncates it blindly, silently dropping rules the agent must follow | **Self-budgeted injection**: `priority: critical` rules are always in (first, full body); the rest fills `MEM_INJECT_BUDGET`; every cut is announced with the command that retrieves it |
 
 ## Measured impact (author's real setup)
@@ -313,10 +313,20 @@ notes** page or with `mem.py list --status working`. (CLI: `mem.py add --working
 conversation history** instead — "what did we actually discuss weeks ago?" — over a derived FTS5 index of
 the Claude Code transcripts, at zero LLM cost. Secrets are stripped before indexing and the index is
 owner-only, gitignored, and never leaves your machine. (CLI: `mem.py sessions "<query>"`, `--list`,
-`--reindex`, `--project <name>`.) The index keeps each message as it was redacted on the day it was
-indexed. After an upgrade that changes the redaction rules, `--reindex` deletes the index and builds
-it again from the transcripts still on disk — and a session whose transcript file is gone by then
-does not come back, so skip the rebuild if you would rather keep those searchable.
+`--reindex`, `--project <name>`, `--limit <n>`: 20 by default, `0` for all, which for a search is
+the 500 matches it reads at most.) `--list` puts the session that was active last first, shows the
+first and the last day of each (one date when they are the same), and ends with how many there are
+in all.
+
+The index keeps each message as it was redacted on the day it was indexed. After an upgrade that
+changes the redaction rules, `--reindex` reads every transcript on disk again. A session whose
+transcript file is gone exists nowhere but in the index, so it is carried over as the index holds
+it, run through the rules of today — which can only add masks — and `--reindex --prune` forgets
+those sessions instead. The new index is built inside the index file and takes the place of the old
+one in a single transaction: a rebuild that fails or is interrupted leaves the index as it was, one
+that finds the index in use by another process changes nothing and says so, and an index file that
+cannot be read at all is moved aside, never deleted. Until that transaction ends the new index is
+held in memory: the command peaked at about 285 MB for an index of 98 MB.
 
 **Fragment refs.** `memory_get` shows a record's body with 1-based line numbers; pass `"<id>:5-9"` (or a
 `lines` arg) to retrieve just those lines and cite a precise line of a longer memory. (CLI: `mem.py get
@@ -665,8 +675,11 @@ available — it never *requires* a model:
   keyword search (with the reason on hover). The dashboard health panel reports the embedder too.
 - **Link suggestions** — on the **Links** page, the closest *unlinked* memory pairs (by cosine over
   the same vectors) are offered as suggested `related-to` edges. You **confirm or dismiss** each one
-  — nothing is linked automatically. It is computed from the stored vectors (no live model at page
-  load); dismissed pairs stay dismissed.
+  — nothing is linked automatically. The pairs are read from the table of alike pairs that the
+  Duplicates page reads too (every pair of vectors at least 0.60 alike), so no model runs at page
+  load and nothing is compared again on every view; vectors that are new since the last view are
+  compared first, for a second and a half at most, and the page says how many still wait.
+  Dismissed pairs stay dismissed.
 
 Vectors live in their own derived file (`store/.embed.db`), separate from the text index and never
 the source of truth — delete it any time and `mem.py embed` rebuilds it.
@@ -746,8 +759,9 @@ replacing values with `[REDACTED:<label>]`:
 
 Two kinds of rule do the work. **Formats** are masked whole, wherever they stand: API, secret and
 access keys after their keyword, Bearer tokens, AWS keys, private key blocks, GitHub, OpenAI, Slack,
-Stripe and Google keys, the prefixed keys LLM providers issue, JWTs, and crypt-style and Argon2
-password hashes. **Keyword rules** start from a word — `password`, `passwd`, `passphrase`, `parola`,
+Stripe and Google keys, the prefixed keys LLM providers issue, the token of a local LM Studio server
+(an id and a secret joined by a colon), JWTs, and crypt-style and Argon2 password hashes.
+**Keyword rules** start from a word — `password`, `passwd`, `passphrase`, `parola`,
 `secret`, `token`, a name ending in `key` — and then look at the value before masking it, because
 to a regex "the password is hunter2" and "the password is required" are the same sentence:
 
@@ -810,7 +824,7 @@ to a model along with everything else.
 ## Tests
 
 ```bash
-python3 tests/test_guards.py             # 534 checks, isolated store, stdlib only
+python3 tests/test_guards.py             # 661 checks, isolated store, stdlib only
 python3 tests/test_guards.py --canary    # remove each guard in turn; the suite must notice
 tools/crawl_ui.py http://127.0.0.1:8841  # reachability, broken links, URL state — no LLM needed
 ```
@@ -820,8 +834,9 @@ keyword rule is fed something it *must* catch, and prose it must leave as writte
 scan, record-delimiter forgery, the one-live-`status` invariant, `protected`, egress across every
 surface, what each hook pushes and when it must stay silent, the duplicate groups and their undo,
 the names the web UI answers to and the pages it takes a POST from, what the MCP server tells a
-client about itself, and — after that class of bug shipped three times — that no link in the web UI
-drops the filters you are looking at.
+client about itself, what a rebuild of the session index keeps, the figures the web UI keeps between
+views, and — after that class of bug shipped three times — that no link in the web UI drops the
+filters you are looking at.
 
 `--canary` is the part worth stealing. It deletes each guard from a scratch copy and requires the
 suite to go red — because a check that passes while the thing it checks is gone reports green and
@@ -847,9 +862,18 @@ On the bundled fixture (14 memories, 48 queries, English + Romanian): keyword `R
 
 `mem.py drift` is the companion for the other direction: memories anchored to files (`files:`)
 whose files have since gone missing, moved, or been committed to many times are reported as worth
-re-reading. It reads no code and judges no memory — it produces a reason to look, never an edit.
-The web dashboard surfaces the count and links to the list, and each row there says which file
-moved and how, because the answer depends on it.
+re-reading, and so is one that names a function, written `name()`, which the project once had and
+no longer has. It understands no code and judges no memory — it produces a reason to look, never
+an edit. The web dashboard surfaces the count and links to the list, and each row there says which
+file moved and how, because the answer depends on it.
+
+What counts as the project is what git lists there: the files it tracks, plus the new ones it does
+not ignore. A copy of a file inside a checkout nested in the project — a worktree, a package fetched
+by a build — or in an ignored build folder is not where the file moved to, and a function that
+survives only in such a copy does not count as still there. In a folder that is not a git
+repository there is no such list: everything under it is searched for a file that moved, and no
+function is looked for, since without a history one that is gone cannot be told from one that was
+never there.
 
 Churn is counted from when the memory was last *touched*, not when it was written. That is what
 makes the report clearable: commits only accumulate, so counting from the creation date would
@@ -912,6 +936,9 @@ Bilingual (English default, Romanian via the EN/RO switch in the top bar).
 - **Dashboard** (`/`): stat cards (each deep-links into the list with a filter), health
   checks (store/staging/index/queue/hooks/git/injection size), recent activity, live updates via
   cheap polling (~4 ms when nothing changed). Consistent top nav + breadcrumbs on every page.
+  Two figures take seconds to work out — how many anchored memories the code has moved on from,
+  and the size of the injection — so they are worked out once, kept, and shown with their age
+  (`MEM_WEB_KEEP`); the view that lists the drifted memories always checks on the spot.
 - **Memories list** (`/memories`): ranked search (same FTS5 index as the CLI),
   grouped/sortable/filterable table, bulk operations (supersede / re-scope / delete),
   supersede-chain navigation; related/blocked links shown on each record.
@@ -997,12 +1024,13 @@ the CLI and the MCP server all read:
 | `MEM_DUPS_THRESHOLD` | `0.80` | how alike two memories must be to be grouped as duplicates (0.60–0.99) |
 | `MEM_WEB_PORT` | `8841` | web UI port (`mem.py serve`) |
 | `MEM_WEB_ALLOWED_HOSTS` | empty | names the web UI answers to besides `localhost`, `127.0.0.1` and `[::1]` on its own port: `name` or `name:port`, comma-separated, no wildcard; read at start — see [Who it answers to](#who-it-answers-to) |
+| `MEM_WEB_KEEP` | `60` | seconds the web UI keeps its two slow figures (the drift count, the size of the injection) before a view has them worked out again behind the page; each is shown with its age, and `0` keeps nothing |
 | `MEM_UI_LANG` | `en` | default web UI language (`ro` for Romanian; per-user EN/RO switch overrides) |
 | `MEM_RECENCY_WEIGHT` | `1.5` | how much fresher memories are nudged up in ranking (0 = pure bm25) |
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama endpoint for offline extraction + embeddings |
 | `MEM_LLM_MODEL` | `qwen2.5:7b-instruct` | model used by `consolidate.py` |
 | `MEM_EMBED_MODEL` | `bge-m3` | embedding model for hybrid search + link suggestions (retrieval only) |
-| `MEM_SUGGEST_THRESHOLD` | `0.62` | min cosine similarity for a suggested link to appear |
+| `MEM_SUGGEST_THRESHOLD` | `0.62` | min cosine similarity for a suggested link to appear (0.60–0.95) |
 | `MEM_DUP_CHECK` | `1` | `mem.py add` warns (never blocks) when a near-duplicate of the same type already exists; `0` to disable |
 | `MEM_DUP_THRESHOLD` | `0.62` | cosine similarity above which the add-time duplicate warning fires |
 | `MEM_RRF_W_DENSE` / `MEM_RRF_W_KEYWORD` | `1.0` | per-retriever weight in the hybrid fusion — measure with `tools/bench_recall.py --store` before changing |
